@@ -10,6 +10,8 @@ public sealed partial class SearchBarControl : UserControl
 {
     private bool _suppressNextSearch;
 
+    public event RoutedEventHandler? BatchImportRequested;
+
     public static readonly DependencyProperty ViewModelProperty =
         DependencyProperty.Register(nameof(ViewModel), typeof(DownloadPageViewModel), typeof(SearchBarControl), new PropertyMetadata(null, OnViewModelChanged));
 
@@ -27,6 +29,11 @@ public sealed partial class SearchBarControl : UserControl
     private static void OnViewModelChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         ((SearchBarControl)d).Bindings.Update();
+    }
+
+    private void OnBatchImportClick(object sender, RoutedEventArgs e)
+    {
+        BatchImportRequested?.Invoke(this, e);
     }
 
     private void OnSearchTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)

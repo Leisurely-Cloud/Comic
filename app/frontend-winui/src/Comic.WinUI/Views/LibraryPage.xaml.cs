@@ -22,6 +22,7 @@ public sealed partial class LibraryPage : Page
     public LibraryPage()
     {
         InitializeComponent();
+        _coverListTemplate = LibraryItemsView.ItemTemplate;
         Loaded += OnLoaded;
     }
 
@@ -29,6 +30,8 @@ public sealed partial class LibraryPage : Page
     {
         ViewModel = ((App)Application.Current).Services.GetRequiredService<LibraryPageViewModel>();
         _archivePageActive = true;
+        StartObservingDownloads();
+        ApplyLibraryListMode(LibrarySettings.LibraryCompactList);
         Bindings.Update();
         base.OnNavigatedTo(e);
     }
@@ -36,7 +39,13 @@ public sealed partial class LibraryPage : Page
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _archivePageActive = false;
+        StopObservingDownloads();
+        _previewDialog?.Hide();
+        _externalFoldersDialog?.Hide();
+        _rulesRequest?.Cancel();
+        _rulesDialog?.Hide();
         ViewModel.CancelArchiveDrop();
+        ViewModel.CancelBatchExportWhenLeaving();
         RecentArchiveMenu.Hide();
         base.OnNavigatedFrom(e);
     }
@@ -82,7 +91,7 @@ public sealed partial class LibraryPage : Page
     private async void OnDeleteMangaClick(object sender, RoutedEventArgs e)
     {
         var selected = ViewModel.SelectedItem;
-        if (selected is null || string.IsNullOrWhiteSpace(selected.RootDir)) return;
+        if (selected is null || selected.IsMounted || string.IsNullOrWhiteSpace(selected.RootDir)) return;
         var selectedRoot = selected.RootDir;
         var selectedTitle = selected.Title;
         using var archiveBlock = BlockArchiveInput();

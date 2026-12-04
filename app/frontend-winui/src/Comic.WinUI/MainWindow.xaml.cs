@@ -30,9 +30,11 @@ public sealed partial class MainWindow : Window
     private readonly SubclassProc _mouseNavigationSubclassProc;
     private IntPtr _windowHandle;
     private bool _mouseNavigationHookInstalled;
+    private bool _windowClosed;
 
-    public MainWindow()
+    public MainWindow(string? launchArchive = null)
     {
+        _pendingLaunchArchive = launchArchive;
         InitializeComponent();
         _mouseNavigationSubclassProc = MouseNavigationWindowProc;
         ApplyWindowIcon();
@@ -47,24 +49,38 @@ public sealed partial class MainWindow : Window
         ApplyTitleBarTheme();
         Activated += OnWindowActivated;
         Closed += OnMainWindowClosed;
+        InstallWindowIntegration();
 
         // 延迟加载主内容
         _ = InitializeAsync();
     }
 
-    private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
+    private void OnWindowActivated(object sender, WindowActivatedEventArgs args) => InstallWindowIntegration();
+
+    private void InstallWindowIntegration()
     {
-        if (_mouseNavigationHookInstalled) return;
+        if (_mouseNavigationHookInstalled || _windowClosed) return;
         _windowHandle = WindowNative.GetWindowHandle(this);
+        if (_windowHandle == IntPtr.Zero) return;
         _mouseNavigationHookInstalled = SetWindowSubclass(
             _windowHandle,
             _mouseNavigationSubclassProc,
             MouseNavigationSubclassId,
             UIntPtr.Zero);
+        if (_mouseNavigationHookInstalled)
+        {
+            InitializeTray();
+            RegisterSavedBatchShortcut();
+        }
     }
 
     private void OnMainWindowClosed(object sender, WindowEventArgs args)
     {
+        _windowClosed = true;
+        _archiveLaunchTimer?.Stop();
+        DisposeTray();
+        UnregisterBatchShortcut();
+        _applicationSettings.ThemeChanged -= OnThemeChanged;
         if (!_mouseNavigationHookInstalled || _windowHandle == IntPtr.Zero) return;
         RemoveWindowSubclass(_windowHandle, _mouseNavigationSubclassProc, MouseNavigationSubclassId);
         _mouseNavigationHookInstalled = false;
@@ -78,6 +94,12 @@ public sealed partial class MainWindow : Window
         UIntPtr subclassId,
         UIntPtr referenceData)
     {
+        if (message == WmHotKey && _batchHotKeyId != 0 && wParam.ToUInt64() == (uint)_batchHotKeyId)
+        {
+            DispatcherQueue.TryEnqueue(OpenBatchImportFromShortcut);
+            return IntPtr.Zero;
+        }
+        if (HandleTrayMessage(message, wParam, lParam)) return IntPtr.Zero;
         if (MainFrame.Content is ShellPage shellPage)
         {
             var handled = message switch
@@ -119,6 +141,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal void SetReaderNavigationHidden(bool hidden)
+    {
+        if (MainFrame.Content is ShellPage shell) shell.SetReaderNavigationHidden(hidden);
+    }
+
     private void OnThemeChanged(object? sender, EventArgs e)
     {
         DispatcherQueue.TryEnqueue(ApplyApplicationTheme);
@@ -158,6 +185,7 @@ public sealed partial class MainWindow : Window
     {
         // 短暂延迟让启动画面显示
         await Task.Delay(800);
+        if (_windowClosed) return;
 
         // 加载主内容
         var shellViewModel = ((App)Application.Current).Services.GetRequiredService<ShellViewModel>();
@@ -166,7 +194,23 @@ public sealed partial class MainWindow : Window
         // 隐藏启动画面，显示主内容
         SplashScreen.Visibility = Visibility.Collapsed;
         MainFrame.Visibility = Visibility.Visible;
-        if (_applicationSettings.CheckUpdatesOnStartup) _ = CheckForUpdateOnStartupAsync();
+        if (_pendingLaunchArchive is null && _applicationSettings.ShouldShowQuickSetup)
+        {
+            try { await ShowQuickSetupAsync(RootGrid.XamlRoot, firstRun: true); }
+            catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("首次设置未完成：{0}", ex.Message); }
+        }
+        if (_windowClosed) return;
+        OpenPendingTrayTasks();
+        ((App)Application.Current).Services.GetRequiredService<DataMaintenanceService>().StartAutomaticBackups();
+        if (_openBatchImportWhenReady && MainFrame.Content is ShellPage batchShell)
+        {
+            _openBatchImportWhenReady = false;
+            batchShell.RequestBatchImport();
+        }
+        var openingArchive = _pendingLaunchArchive is not null;
+        _archiveLaunchReady = true;
+        OpenPendingLaunchArchive();
+        if (!openingArchive && _applicationSettings.CheckUpdatesOnStartup) _ = CheckForUpdateOnStartupAsync();
     }
 
     private async Task CheckForUpdateOnStartupAsync()

@@ -4,7 +4,7 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>
 
-    <!-- .NET 9 默认只审计直接依赖，这里显式覆盖传递依赖并关注高危以上问题。 -->
+    <!-- 显式审计直接依赖和传递依赖，关注高危以上漏洞。 -->
     <NuGetAudit>true</NuGetAudit>
     <NuGetAuditMode>all</NuGetAuditMode>
     <NuGetAuditLevel>high</NuGetAuditLevel>

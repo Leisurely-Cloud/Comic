@@ -42,6 +42,10 @@ public sealed class DownloadTaskDto
     [JsonPropertyName("progress")]
     public double Progress { get; set; }
 
+    [JsonPropertyName("queue_priority")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long QueuePriority { get; set; }
+
     [JsonPropertyName("download_speed_bytes_per_second")]
     public double DownloadSpeedBytesPerSecond { get; set; }
 
@@ -110,6 +114,8 @@ public sealed class DownloadActionResponse
 {
     [JsonPropertyName("status")]
     public string Status { get; set; } = string.Empty;
+
+    internal bool RetryStarted { get; init; }
 }
 
 public sealed class DownloadHistoryItem : ObservableObject

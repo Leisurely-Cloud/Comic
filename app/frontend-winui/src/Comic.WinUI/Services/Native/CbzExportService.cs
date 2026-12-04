@@ -9,7 +9,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Comic.WinUI.Services.Native;
 
 /// <summary>CBZ 导出服务:把书库中已完成的章节打包为 CBZ 压缩档并写入 ComicInfo.xml。</summary>
-public sealed class CbzExportService : IDisposable
+public sealed partial class CbzExportService : IDisposable
 {
     private readonly LibraryStorageService _library;
     private readonly ILogger<CbzExportService> _logger;
@@ -91,22 +91,23 @@ public sealed class CbzExportService : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         var resolvedRoot = _library.ResolveLibraryRoot(rootDir);
         var metadata = _library.LoadLibraryMetadata(resolvedRoot);
-        PruneFinishedExports();
-        var taskId = Guid.NewGuid().ToString("N")[..8];
-        var state = new ExportTaskState
+        var progress = new ExportCbzProgress
         {
-            Progress = new ExportCbzProgress
-            {
-                Id = taskId,
-                Status = "running",
-                MangaTitle = metadata?.MangaTitle is { Length: > 0 } metadataTitle ? metadataTitle : Path.GetFileName(resolvedRoot),
-            },
+            MangaTitle = metadata?.MangaTitle is { Length: > 0 } metadataTitle ? metadataTitle : Path.GetFileName(resolvedRoot),
         };
-        _exports[taskId] = state;
-        state.Worker = Task.Run(
-            () => ProcessExportAsync(state, resolvedRoot, metadata, state.Cancellation.Token),
-            CancellationToken.None);
-        return Task.FromResult(new ExportCbzResponse { Status = "ok", TaskId = taskId, Message = "导出任务已创建" });
+        return StartExport(progress, (state, token) => ProcessExportAsync(state, resolvedRoot, metadata, token));
+    }
+
+    private Task<ExportCbzResponse> StartExport(
+        ExportCbzProgress progress, Func<ExportTaskState, CancellationToken, Task> export)
+    {
+        PruneFinishedExports();
+        progress.Id = Guid.NewGuid().ToString("N")[..8];
+        progress.Status = "running";
+        var state = new ExportTaskState { Progress = progress };
+        _exports[progress.Id] = state;
+        state.Worker = Task.Run(() => export(state, state.Cancellation.Token), CancellationToken.None);
+        return Task.FromResult(new ExportCbzResponse { Status = "ok", TaskId = progress.Id, Message = "导出任务已创建" });
     }
 
     public Task<ExportCbzProgress> GetExportProgressAsync(string taskId, CancellationToken cancellationToken = default)
@@ -151,15 +152,11 @@ public sealed class CbzExportService : IDisposable
                 if (images.Count == 0) skipped.Add(chapter.Name);
                 else
                 {
-                    await CreateCbzAsync(
+                    await WriteArchiveAsync(
                         Path.Combine(exportDirectory, chapter.Name + ".cbz"),
-                        images,
-                        simplifiedMangaTitle,
-                        chapterTitle,
-                        index + 1,
-                        chapters.Count,
-                        mangaUrl,
-                        cancellationToken);
+                        images.Select(image => new ArchiveImage(image, Path.GetFileName(image))).ToArray(),
+                        CreateComicInfo(simplifiedMangaTitle, chapterTitle, chapters.Count, images.Count, mangaUrl, index + 1),
+                        overwrite: true, onPageWritten: null, cancellationToken);
                     exported++;
                 }
                 lock (state.Gate)
@@ -196,57 +193,60 @@ public sealed class CbzExportService : IDisposable
         }
     }
 
-    private static async Task CreateCbzAsync(
-        string archivePath,
-        IReadOnlyCollection<string> images,
-        string mangaTitle,
-        string chapterTitle,
-        int chapterNumber,
-        int chapterCount,
-        string mangaUrl,
-        CancellationToken cancellationToken)
+    private sealed record ArchiveImage(string SourcePath, string EntryName);
+
+    private static XDocument CreateComicInfo(string series, string title, int chapters, int pages, string url, int? number = null) =>
+        new(new XDeclaration("1.0", "utf-8", null),
+            new XElement("ComicInfo",
+                new XElement("Series", series),
+                new XElement("Title", title),
+                number is { } chapter ? new XElement("Number", chapter) : null,
+                new XElement("Count", chapters),
+                new XElement("PageCount", pages),
+                new XElement("Manga", "YesAndRightToLeft"),
+                string.IsNullOrWhiteSpace(url) ? null : new XElement("Web", url)));
+
+    private static async Task<bool> WriteArchiveAsync(
+        string archivePath, IReadOnlyCollection<ArchiveImage> images, XDocument comicInfo,
+        bool overwrite, Action<int>? onPageWritten, CancellationToken cancellationToken)
     {
-        var temporaryPath = archivePath + ".tmp";
-        if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+        var temporaryPath = Path.Combine(Path.GetDirectoryName(archivePath)!, $".{Guid.NewGuid():N}.cbz.tmp");
+        var written = 0;
+        var temporaryCreated = false;
         try
         {
-            await using (var output = File.Create(temporaryPath))
-            using (var archive = new ZipArchive(output, ZipArchiveMode.Create, false, Encoding.UTF8))
+            await using (var output = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                foreach (var imagePath in images)
+                temporaryCreated = true;
+                using var archive = new ZipArchive(output, ZipArchiveMode.Create, false, Encoding.UTF8);
+                foreach (var page in images)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    // JPEG/PNG/WebP/GIF 已压缩，直接存储以免再次 Deflate 消耗 CPU；BMP 继续压缩。
-                    var compression = string.Equals(Path.GetExtension(imagePath), ".bmp", StringComparison.OrdinalIgnoreCase)
+                    var compression = string.Equals(Path.GetExtension(page.SourcePath), ".bmp", StringComparison.OrdinalIgnoreCase)
                         ? CompressionLevel.Optimal
                         : CompressionLevel.NoCompression;
-                    var entry = archive.CreateEntry(Path.GetFileName(imagePath), compression);
-                    await using var target = entry.Open();
-                    await using var source = File.OpenRead(imagePath);
-                    await source.CopyToAsync(target, cancellationToken);
+                    var entry = archive.CreateEntry(page.EntryName, compression);
+                    await using (var target = entry.Open())
+                    await using (var source = File.OpenRead(page.SourcePath))
+                        await source.CopyToAsync(target, cancellationToken);
+                    onPageWritten?.Invoke(++written);
                 }
-                var comicInfo = new XDocument(
-                    new XDeclaration("1.0", "utf-8", null),
-                    new XElement("ComicInfo",
-                        new XElement("Series", mangaTitle),
-                        new XElement("Title", chapterTitle),
-                        new XElement("Number", chapterNumber),
-                        new XElement("Count", chapterCount),
-                        new XElement("PageCount", images.Count),
-                        new XElement("Manga", "YesAndRightToLeft"),
-                        string.IsNullOrWhiteSpace(mangaUrl) ? null : new XElement("Web", mangaUrl)));
+
                 var infoEntry = archive.CreateEntry("ComicInfo.xml", CompressionLevel.Optimal);
                 await using var infoStream = infoEntry.Open();
                 await using var writer = new StreamWriter(infoStream, new UTF8Encoding(false));
-                await writer.WriteAsync(comicInfo.ToString(SaveOptions.DisableFormatting));
+                await writer.WriteAsync(comicInfo.ToString(SaveOptions.DisableFormatting).AsMemory(), cancellationToken);
             }
 
-            File.Move(temporaryPath, archivePath, true);
+            cancellationToken.ThrowIfCancellationRequested();
+            try { File.Move(temporaryPath, archivePath, overwrite); }
+            catch (IOException) when (!overwrite && File.Exists(archivePath)) { return false; }
+            temporaryCreated = false;
+            return true;
         }
-        catch
+        finally
         {
-            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
-            throw;
+            if (temporaryCreated) File.Delete(temporaryPath);
         }
     }
 
@@ -262,6 +262,12 @@ public sealed class CbzExportService : IDisposable
         ExportDir = value.ExportDir,
         SkippedChapters = value.SkippedChapters.ToList(),
         Error = value.Error,
+        TotalBooks = value.TotalBooks,
+        ProcessedBooks = value.ProcessedBooks,
+        CurrentPage = value.CurrentPage,
+        TotalPages = value.TotalPages,
+        SkippedExistingCount = value.SkippedExistingCount,
+        FailedBooks = value.FailedBooks.ToList(),
     };
 
     private sealed class ExportTaskState : IDisposable

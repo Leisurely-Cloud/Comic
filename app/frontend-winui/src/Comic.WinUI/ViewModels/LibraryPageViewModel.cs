@@ -3,7 +3,6 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Comic.WinUI.Models;
@@ -26,8 +25,6 @@ public partial class LibraryPageViewModel : ObservableObject
     private int _loadRequest;
     private int _totalItems;
     private readonly int _pageSize;
-    private CancellationTokenSource? _exportCts;
-    private string _exportTaskId = string.Empty;
 
     public LibraryPageViewModel(
         BackendClient backendClient,
@@ -128,6 +125,8 @@ public partial class LibraryPageViewModel : ObservableObject
     public string SelectedSiteName => SelectedItem?.SiteName ?? string.Empty;
 
     public string SelectedCoverUrl => SelectedItem?.CoverUrl ?? string.Empty;
+    public string SelectedLocalCoverPath => SelectedItem?.LocalCoverPath ?? string.Empty;
+    public long SelectedCoverRevision => SelectedItem?.CoverRevision ?? 0;
 
     public string SelectedChapterSummary => SelectedItem is null ? string.Empty : $"{SelectedItem.DownloadedChapterCount} 章";
 
@@ -138,8 +137,11 @@ public partial class LibraryPageViewModel : ObservableObject
     public string SelectedFavoriteButtonText => SelectedItem?.FavoriteButtonText ?? "收藏";
     public bool SelectedHasDuplicates => SelectedItem?.HasDuplicateDirectories == true;
 
+    public bool CanWriteSelectedManga => SelectedItem is { IsMounted: false };
+    public string SelectedMountSource => SelectedItem is { IsMounted: true } item ? $"挂载来源  {item.ExternalRoot}" : string.Empty;
+
     public bool CanDeleteSelectedManga =>
-        SelectedItem is not null &&
+        SelectedItem is { IsMounted: false } &&
         !string.IsNullOrWhiteSpace(SelectedItem.RootDir) &&
         !IsDeleting;
 
@@ -217,28 +219,26 @@ public partial class LibraryPageViewModel : ObservableObject
     }
 
     [RelayCommand]
-    public async Task LoadAsync(CancellationToken cancellationToken = default)
+    public Task LoadAsync(CancellationToken cancellationToken = default) => LoadCoreAsync(preserveItems: false, cancellationToken);
+
+    private async Task LoadCoreAsync(bool preserveItems, CancellationToken cancellationToken)
     {
         var request = Interlocked.Increment(ref _loadRequest);
-        PageError = string.Empty;
-        LibraryStatus = string.Empty;
-        IsLoading = true;
+        if (!preserveItems)
+        {
+            PageError = string.Empty;
+            LibraryStatus = string.Empty;
+            IsLoading = true;
+        }
         try
         {
             var result = await _backendClient.GetLibraryAsync(
                 keyword: Keyword.Trim(), page: _currentPage, pageSize: _pageSize,
                 completion: CompletionFilter, favoritesOnly: FavoritesOnly, updatesOnly: UpdatesOnly, sort: Sort,
                 cancellationToken: cancellationToken, shelfId: SelectedShelf?.Id ?? string.Empty, tag: TagFilter,
-                readingStatus: ReadingFilter);
-            if (request != _loadRequest) return;
-            Items.Clear();
-            foreach (var item in result.Items)
-            {
-                var viewModel = LibraryItemViewModel.FromDto(item);
-                viewModel.ContinueReadingText = BuildContinueReadingText(item.RootDir);
-                viewModel.OrganizationText = DescribeOrganization(item.RootDir);
-                Items.Add(viewModel);
-            }
+                readingStatus: ReadingFilter, smartShelf: (LibrarySmartShelf)SmartShelfIndex);
+            if (request != _loadRequest || cancellationToken.IsCancellationRequested) return;
+            UpdateLibraryItems(result, preserveItems);
 
             _totalItems = result.Total;
             _currentPage = result.Page;
@@ -247,7 +247,6 @@ public partial class LibraryPageViewModel : ObservableObject
             ReadCount = result.ReadCount;
             ContinueReadingRoot = result.LatestReadingItem?.RootDir ?? string.Empty;
             ContinueReadingTitle = result.LatestReadingItem?.Title ?? string.Empty;
-            SelectedItem = Items.FirstOrDefault();
             OnPropertyChanged(nameof(TotalPages));
             OnPropertyChanged(nameof(CanGoPrevious));
             OnPropertyChanged(nameof(CanGoNext));
@@ -430,6 +429,12 @@ public partial class LibraryPageViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedAuthor));
         OnPropertyChanged(nameof(SelectedSiteName));
         OnPropertyChanged(nameof(SelectedCoverUrl));
+        OnPropertyChanged(nameof(SelectedLocalCoverPath));
+        OnPropertyChanged(nameof(SelectedCoverRevision));
+        OnPropertyChanged(nameof(CanWriteSelectedManga));
+        OnPropertyChanged(nameof(SelectedMountSource));
+        OnPropertyChanged(nameof(CanFollowSelectedManga));
+        OnPropertyChanged(nameof(SelectedFollowButtonText));
         OnPropertyChanged(nameof(SelectedChapterSummary));
         OnPropertyChanged(nameof(SelectedLastChapter));
         OnPropertyChanged(nameof(SelectedContinueReading));
@@ -440,7 +445,10 @@ public partial class LibraryPageViewModel : ObservableObject
         OnPropertyChanged(nameof(CanSetReadingStatus));
     }
 
-    partial void OnCompletionFilterIndexChanged(int value) => _ = SearchAsync();
+    partial void OnCompletionFilterIndexChanged(int value)
+    {
+        if (!_suppressFilterSearch) _ = SearchAsync();
+    }
     partial void OnFavoritesOnlyChanged(bool value) => _ = SearchAsync();
     partial void OnUpdatesOnlyChanged(bool value) => _ = SearchAsync();
     partial void OnSortIndexChanged(int value) => _ = SearchAsync();
@@ -467,153 +475,6 @@ public partial class LibraryPageViewModel : ObservableObject
             LibraryStatus = $"已将 {count} 个重复目录移入回收站。";
         }
         catch (Exception ex) { PageError = $"清理失败：{ex.Message}"; }
-    }
-
-    [RelayCommand]
-    public async Task ExportCbz(CancellationToken cancellationToken = default)
-    {
-        if (SelectedItem is null || string.IsNullOrWhiteSpace(SelectedItem.RootDir))
-        {
-            PageError = "请先选择一部漫画。";
-            return;
-        }
-
-        if (IsExporting)
-        {
-            return;
-        }
-
-        // 开始新导出前清理上一次的残留。上面的 IsExporting 守卫已保证此刻没有正在运行的
-        // 导出,所以这里只是清掉上一个任务号、并取消可能仍在收尾的订阅循环。
-        // 用户主动取消走 CancelExportCommand,不是这条路径。
-        await RequestServerExportCancelAsync();
-        _exportCts?.Cancel();
-        _exportCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var token = _exportCts.Token;
-
-        try
-        {
-            IsExporting = true;
-            ShowExportResult = true;
-            ExportStatusTitle = "CBZ 导出中";
-            ExportStatusText = "正在启动导出...";
-            ExportOutputDirectory = string.Empty;
-            ExportProgress = 0;
-            PageError = string.Empty;
-
-            var response = await _backendClient.ExportCbzAsync(SelectedItem.RootDir, token);
-            if (string.IsNullOrEmpty(response.TaskId))
-            {
-                ExportStatusTitle = "CBZ 导出失败";
-                ExportStatusText = "导出任务创建失败。";
-                PageError = ExportStatusText;
-                IsExporting = false;
-                return;
-            }
-
-            // 记下任务号:取消时必须通知服务端真正停止导出线程,
-            // 否则只是本地停止轮询,后台仍在继续写文件。
-            _exportTaskId = response.TaskId;
-
-            await foreach (var stateEvent in _eventStream.SubscribeExportAsync(response.TaskId, token))
-            {
-                if (stateEvent.JsonPayload is null) continue;
-
-                var progress = JsonSerializer.Deserialize<ExportCbzProgress>(stateEvent.JsonPayload);
-                if (progress is null) continue;
-
-                if (!string.IsNullOrWhiteSpace(progress.ExportDir))
-                {
-                    ExportOutputDirectory = progress.ExportDir;
-                }
-
-                ExportStatusText = progress.TotalChapters > 0
-                    ? $"正在导出 {progress.CurrentIndex}/{progress.TotalChapters} 章：{progress.CurrentChapter}"
-                    : progress.Status == "completed" ? "导出完成" : progress.Status == "failed" ? $"导出失败: {progress.Error}" : "准备中...";
-
-                ExportProgress = progress.TotalChapters > 0
-                    ? (double)progress.CurrentIndex / progress.TotalChapters * 100.0
-                    : progress.Status == "completed" ? 100.0 : 0;
-
-                if (progress.Status == "completed")
-                {
-                    ExportStatusTitle = "CBZ 导出完成";
-                    ExportStatusText = progress.SkippedChapters.Count > 0
-                        ? $"已生成 {progress.ExportedCount} 个文件，跳过 {progress.SkippedChapters.Count} 个空章节。"
-                        : $"已生成 {progress.ExportedCount} 个 CBZ 文件。";
-                    ExportProgress = 100;
-                    break;
-                }
-
-                if (progress.Status == "failed")
-                {
-                    ExportStatusTitle = "CBZ 导出失败";
-                    ExportStatusText = $"导出失败：{progress.Error}";
-                    PageError = ExportStatusText;
-                    break;
-                }
-
-                if (progress.Status == "cancelled")
-                {
-                    ExportStatusTitle = "CBZ 导出已取消";
-                    ExportStatusText = progress.ExportedCount > 0
-                        ? $"已取消，保留了已生成的 {progress.ExportedCount} 个 CBZ 文件。"
-                        : "导出已取消。";
-                    break;
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            await RequestServerExportCancelAsync();
-            ExportStatusTitle = "CBZ 导出已取消";
-            ExportStatusText = "导出已取消";
-        }
-        catch (BackendApiException ex)
-        {
-            ExportStatusTitle = "CBZ 导出失败";
-            ExportStatusText = ex.Error.Message;
-            PageError = ExportStatusText;
-        }
-        catch (Exception ex)
-        {
-            ExportStatusTitle = "CBZ 导出失败";
-            ExportStatusText = $"导出异常：{ex.Message}";
-            PageError = ExportStatusText;
-        }
-        finally
-        {
-            IsExporting = false;
-        }
-    }
-
-    /// <summary>取消正在进行的 CBZ 导出。</summary>
-    [RelayCommand]
-    private async Task CancelExport()
-    {
-        if (!IsExporting) return;
-        ExportStatusText = "正在取消导出...";
-        await RequestServerExportCancelAsync();
-        _exportCts?.Cancel();
-    }
-
-    /// <summary>
-    /// 通知服务端停止导出线程。仅停止本地轮询是不够的:导出 worker 会继续写文件。
-    /// 取消本身失败不应影响调用方,所以这里吞掉异常。
-    /// </summary>
-    private async Task RequestServerExportCancelAsync()
-    {
-        if (string.IsNullOrEmpty(_exportTaskId)) return;
-        var taskId = _exportTaskId;
-        _exportTaskId = string.Empty;
-        try
-        {
-            await _backendClient.CancelExportAsync(taskId, CancellationToken.None);
-        }
-        catch (Exception)
-        {
-            // 取消失败不影响调用方,导出线程最终也会随进程退出。
-        }
     }
 
     [RelayCommand]
@@ -652,6 +513,8 @@ public partial class LibraryPageViewModel : ObservableObject
 
 public partial class LibraryItemViewModel : ObservableObject
 {
+    internal LibraryItemDto? Snapshot { get; private init; }
+
     [ObservableProperty]
     public partial bool IsMarked { get; set; }
 
@@ -678,8 +541,16 @@ public partial class LibraryItemViewModel : ObservableObject
     [ObservableProperty]
     public partial string CoverUrl { get; set; } = string.Empty;
 
+    public string ExternalRoot { get; init; } = string.Empty;
+    public string LocalCoverPath { get; init; } = string.Empty;
+    public long CoverRevision { get; init; }
+    public bool IsMounted => ExternalRoot.Length > 0;
+
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DownloadedChaptersText))]
     public partial int DownloadedChapterCount { get; set; }
+
+    public string DownloadedChaptersText => $"{DownloadedChapterCount} 章";
 
     [ObservableProperty]
     public partial string LastDownloadedChapterTitle { get; set; } = string.Empty;
@@ -742,12 +613,16 @@ public partial class LibraryItemViewModel : ObservableObject
     {
         return new LibraryItemViewModel
         {
+            Snapshot = dto,
             Title = dto.Title,
             SiteName = dto.SiteName,
             Author = dto.Author,
             RootDir = dto.RootDir,
+            ExternalRoot = dto.ExternalRoot,
             MangaUrl = dto.MangaUrl,
             CoverUrl = dto.CoverUrl,
+            LocalCoverPath = dto.LocalCoverPath,
+            CoverRevision = dto.CoverRevision,
             DownloadedChapterCount = dto.DownloadedChapterCount,
             LastDownloadedChapterTitle = dto.LastDownloadedChapterTitle,
             IsFavorite = dto.IsFavorite,

@@ -6,7 +6,36 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:models="using:Comic.WinUI.Models"
+    xmlns:controls="using:Comic.WinUI.Controls"
+    xmlns:viewModels="using:Comic.WinUI.ViewModels"
     mc:Ignorable="d">
+
+    <Page.Resources>
+        <DataTemplate x:Key="CompactLibraryItemTemplate" x:DataType="viewModels:LibraryItemViewModel">
+            <Grid Padding="8,4" ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center" Spacing="2">
+                    <TextBlock Text="{x:Bind Title, Mode=OneWay}"
+                               Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{x:Bind ContinueReadingText, Mode=OneWay}"
+                               Visibility="{x:Bind ContinueReadingText, Mode=OneWay, Converter={StaticResource StringToVisibilityConverter}}"
+                               FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <TextBlock Text="{x:Bind ReadingStatusText, Mode=OneWay}" FontSize="12" />
+                    <TextBlock Text="{x:Bind DownloadedChaptersText, Mode=OneWay}" FontSize="12" Opacity="0.7" />
+                </StackPanel>
+                <CheckBox Grid.Column="2" IsChecked="{x:Bind IsMarked, Mode=TwoWay}"
+                          MinWidth="0" VerticalAlignment="Center"
+                          AutomationProperties.Name="勾选此漫画进行批量操作" />
+            </Grid>
+        </DataTemplate>
+    </Page.Resources>
 
     <Grid Padding="24,16,24,24" RowSpacing="12" Background="Transparent"
           AllowDrop="True" DragOver="OnArchiveDragOver" Drop="OnArchiveDrop">
@@ -23,6 +52,7 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
@@ -51,7 +81,9 @@
                             <TextBlock Text="{x:Bind ViewModel.ImportButtonText, Mode=OneWay}" />
                         </StackPanel>
                     </Button>
-                    <Button Grid.Column="4" VerticalAlignment="Center"
+                    <Button Grid.Column="4" VerticalAlignment="Center" Content="外部目录"
+                            ToolTipService.ToolTip="添加或解除外部书库挂载" Click="OnExternalFoldersClick" />
+                    <Button Grid.Column="5" VerticalAlignment="Center"
                             Command="{x:Bind ViewModel.RefreshLibraryCommand, Mode=OneWay}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE72C;" FontSize="14" />
@@ -62,12 +94,22 @@
                 <Grid ColumnSpacing="10">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="180" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <ComboBox Header="本地书架" ItemsSource="{x:Bind ViewModel.Shelves}" DisplayMemberPath="Name"
                               SelectedItem="{x:Bind ViewModel.SelectedShelf, Mode=TwoWay}" HorizontalAlignment="Stretch" />
                     <TextBox Grid.Column="1" Header="标签" PlaceholderText="标签精确筛选（点击搜索应用）" Text="{x:Bind ViewModel.TagFilter, Mode=TwoWay}" />
                     <Button Grid.Column="2" Content="管理书架" Click="OnManageShelvesClick" VerticalAlignment="Bottom" />
-                    <Button Grid.Column="3" Content="整理勾选漫画" Click="OnOrganizeMarkedClick" VerticalAlignment="Bottom" />
+                    <Button Grid.Column="3" Content="批量操作" VerticalAlignment="Bottom">
+                        <Button.Flyout>
+                            <MenuFlyout>
+                                <MenuFlyoutItem Text="整理勾选漫画" Click="OnOrganizeMarkedClick" />
+                                <MenuFlyoutItem Text="批量导出整本 CBZ" Click="OnExportMarkedCbzClick"
+                                                IsEnabled="{x:Bind ViewModel.IsExporting, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+                    <Button Grid.Column="4" Content="按规则整理" Click="OnOrganizeByRuleClick" VerticalAlignment="Bottom" />
                 </Grid>
                 <StackPanel Orientation="Horizontal" Spacing="16">
                     <ComboBox Width="120" Header="下载状态" SelectedIndex="{x:Bind ViewModel.CompletionFilterIndex, Mode=TwoWay}">
@@ -97,16 +139,20 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="{x:Bind ViewModel.ReadingSummary, Mode=OneWay}" VerticalAlignment="Center" FontSize="13"
-                               ToolTipService.ToolTip="计数遵循关键词、下载状态、收藏和书架标签筛选，涵盖所有页" />
+                               ToolTipService.ToolTip="计数遵循关键词、下载状态、收藏、智能书架和本地书架筛选，涵盖所有页" />
                     <SplitButton Grid.Column="1" Content="打开 CBZ / ZIP" Click="OnOpenArchiveClick"
+                                 MinWidth="152" MinHeight="36" VerticalAlignment="Center"
+                                 HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                                  IsEnabled="{x:Bind ViewModel.IsResolvingArchiveDrop, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}"
                                  ToolTipService.ToolTip="也可拖入单个 CBZ / ZIP 直接阅读；右侧箭头可查看最近打开记录">
                         <SplitButton.Flyout>
                             <MenuFlyout x:Name="RecentArchiveMenu" Opening="OnRecentArchiveMenuOpening" />
                         </SplitButton.Flyout>
                     </SplitButton>
-                    <Button Grid.Column="2" Content="查看在读" Command="{x:Bind ViewModel.ShowReadingCommand, Mode=OneWay}" />
+                    <Button Grid.Column="2" Content="查看在读" MinWidth="152" MinHeight="36" VerticalAlignment="Center"
+                            Command="{x:Bind ViewModel.ShowReadingCommand, Mode=OneWay}" />
                     <Button Grid.Column="3" Content="继续阅读" Click="OnContinueReadingClick"
+                            MinWidth="152" MinHeight="36" VerticalAlignment="Center"
                             IsEnabled="{x:Bind ViewModel.CanContinueReading, Mode=OneWay}"
                             ToolTipService.ToolTip="{x:Bind ViewModel.ContinueReadingTitle, Mode=OneWay}" />
                 </Grid>
@@ -148,13 +194,14 @@
                     <TextBlock Text="{x:Bind ViewModel.ExportStatusTitle, Mode=OneWay}"
                                FontWeight="SemiBold" />
                     <TextBlock Text="{x:Bind ViewModel.ExportStatusText, Mode=OneWay}"
-                               FontSize="12" Opacity="0.75" TextTrimming="CharacterEllipsis" />
+                               FontSize="12" Opacity="0.75" TextWrapping="Wrap" />
                 </StackPanel>
                 <Button Grid.Column="2" Content="打开输出目录"
                         Visibility="{x:Bind ViewModel.ExportOutputDirectory, Mode=OneWay, Converter={StaticResource StringToVisibilityConverter}}"
                         Command="{x:Bind ViewModel.OpenExportDirectoryCommand, Mode=OneWay}" />
                 <Button Grid.Column="3" Content="取消"
                         Visibility="{x:Bind ViewModel.IsExporting, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"
+                        IsEnabled="{x:Bind ViewModel.IsExportCancelling, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}"
                         Command="{x:Bind ViewModel.CancelExportCommand, Mode=OneWay}" />
                 <Button Grid.Column="3" Content="完成"
                         Visibility="{x:Bind ViewModel.IsExporting, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}"
@@ -183,9 +230,28 @@
                         <RowDefinition Height="*" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
-                    <StackPanel Grid.Row="0" Spacing="2" Margin="0,0,0,8">
-                        <TextBlock Text="已下载漫画" Style="{StaticResource SectionHeaderTextBlockStyle}" />
-                    </StackPanel>
+                    <Grid Grid.Row="0" ColumnSpacing="8" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox Grid.Column="0" HorizontalAlignment="Left" MinWidth="120"
+                                  AutomationProperties.Name="智能书架"
+                                  ToolTipService.ToolTip="智能书架"
+                                  SelectedIndex="{x:Bind ViewModel.SmartShelfIndex, Mode=TwoWay}">
+                            <ComboBoxItem Content="全部漫画" />
+                            <ComboBoxItem Content="已下载 · 待读" />
+                            <ComboBoxItem Content="本周新增" />
+                            <ComboBoxItem Content="在读 · 未下完" />
+                        </ComboBox>
+                        <Button Grid.Column="1" Content="试读" Click="OnPreviewClick"
+                                IsEnabled="{x:Bind ViewModel.HasItems, Mode=OneWay}"
+                                ToolTipService.ToolTip="选中一本漫画后按空格试读" />
+                        <ToggleButton x:Name="CompactListButton" Grid.Column="2" Content="紧凑"
+                                      AutomationProperties.Name="紧凑列表"
+                                      ToolTipService.ToolTip="切换紧凑列表" Click="OnCompactListClick" />
+                    </Grid>
 
                     <!-- Loading Indicator -->
                     <StackPanel Grid.Row="1"
@@ -206,17 +272,17 @@
                                 Visibility="{x:Bind ViewModel.HasItems, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                         <FontIcon Glyph="&#xE8D1;" FontSize="48" Opacity="0.5"
                                   HorizontalAlignment="Center" />
-                        <TextBlock Text="漫画库为空"
+                        <TextBlock Text="没有符合条件的漫画"
                                    Style="{StaticResource BodyTextBlockStyle}"
                                    Opacity="0.7"
                                    HorizontalAlignment="Center" />
-                        <TextBlock Text="下载漫画后将在此显示，也可拖入单个 CBZ / ZIP 阅读"
+                        <TextBlock Text="可调整筛选条件，或拖入单个 CBZ / ZIP 阅读"
                                    FontSize="12" Opacity="0.6"
                                    MaxWidth="260" TextWrapping="Wrap" TextAlignment="Center"
                                    HorizontalAlignment="Center" />
                     </StackPanel>
 
-                    <ListView Grid.Row="1"
+                    <ListView x:Name="LibraryItemsView" Grid.Row="1" PreviewKeyDown="OnLibraryListKeyDown"
                               ItemsSource="{x:Bind ViewModel.Items, Mode=OneWay}"
                               SelectedItem="{x:Bind ViewModel.SelectedItem, Mode=TwoWay}"
                               SelectionMode="Single"
@@ -236,8 +302,9 @@
                                         <Grid>
                                             <FontIcon Glyph="&#xE8F1;" FontSize="20" Opacity="0.35"
                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                            <Image Source="{x:Bind CoverUrl, Mode=OneWay, Converter={StaticResource StringToImageSourceConverter}}"
-                                                   Stretch="UniformToFill" />
+                                            <controls:LibraryCoverImage CoverSource="{x:Bind CoverUrl, Mode=OneWay}"
+                                                                       FallbackSource="{x:Bind LocalCoverPath, Mode=OneWay}"
+                                                                       Revision="{x:Bind CoverRevision, Mode=OneWay}" />
                                         </Grid>
                                     </Border>
                                         <Border CornerRadius="6"
@@ -302,7 +369,7 @@
                                                    Visibility="{x:Bind HasDuplicateDirectories, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
                                     </StackPanel>
                                     <CheckBox Grid.Column="2" IsChecked="{x:Bind IsMarked, Mode=TwoWay}" VerticalAlignment="Center"
-                                              AutomationProperties.Name="勾选此漫画进行批量整理" />
+                                              AutomationProperties.Name="勾选此漫画进行批量操作" />
                                 </Grid>
                             </DataTemplate>
                         </ListView.ItemTemplate>
@@ -331,21 +398,26 @@
             <!-- Detail Panel -->
             <Border Grid.Column="1" Style="{StaticResource CardBorderStyle}">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="8">
+                    <StackPanel Spacing="8" Margin="0,0,12,0">
                         <TextBlock Text="漫画详情" Style="{StaticResource SectionHeaderTextBlockStyle}" />
-                        <Border Width="120" Height="160" CornerRadius="8"
-                                HorizontalAlignment="Center"
-                                Background="{ThemeResource ControlFillColorDefaultBrush}">
-                            <Grid>
-                                <FontIcon Glyph="&#xE8F1;" FontSize="30" Opacity="0.3"
-                                          HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                <Image Source="{x:Bind ViewModel.SelectedCoverUrl, Mode=OneWay, Converter={StaticResource StringToImageSourceConverter}}"
-                                       Stretch="UniformToFill" />
-                            </Grid>
-                        </Border>
-                        <TextBlock Text="{x:Bind ViewModel.SelectedTitle, Mode=OneWay}"
-                                   Style="{StaticResource BodyStrongTextBlockStyle}"
-                                   TextWrapping="WrapWholeWords" />
+                        <Grid>
+                            <Border x:Name="LibraryCoverTint" CornerRadius="10" Opacity="0.16" IsHitTestVisible="False" />
+                            <StackPanel Padding="12" Spacing="8">
+                                <Border Width="120" Height="160" CornerRadius="8" HorizontalAlignment="Center"
+                                        Background="{ThemeResource ControlFillColorDefaultBrush}">
+                                    <Grid>
+                                        <FontIcon Glyph="&#xE8F1;" FontSize="30" Opacity="0.3"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <controls:LibraryCoverImage CoverSource="{x:Bind ViewModel.SelectedCoverUrl, Mode=OneWay}"
+                                                                    FallbackSource="{x:Bind ViewModel.SelectedLocalCoverPath, Mode=OneWay}"
+                                                                    Revision="{x:Bind ViewModel.SelectedCoverRevision, Mode=OneWay}"
+                                                                    TintTarget="{x:Bind LibraryCoverTint}" />
+                                    </Grid>
+                                </Border>
+                                <TextBlock Text="{x:Bind ViewModel.SelectedTitle, Mode=OneWay}"
+                                           Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="WrapWholeWords" />
+                            </StackPanel>
+                        </Grid>
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="50" />
@@ -376,16 +448,22 @@
                         </Grid>
                         <TextBlock Text="{x:Bind ViewModel.SelectedLastChapter, Mode=OneWay}"
                                    TextWrapping="WrapWholeWords" Opacity="0.8" FontSize="12" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="阅读状态" VerticalAlignment="Center" Opacity="0.7" />
+                            <TextBlock Text="{x:Bind ViewModel.SelectedReadingStatusText, Mode=OneWay}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="阅读状态" VerticalAlignment="Center" Opacity="0.7" />
-                            <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.SelectedReadingStatusText, Mode=OneWay}"
-                                       VerticalAlignment="Center" />
-                            <Button Grid.Column="2" Content="设置状态" IsEnabled="{x:Bind ViewModel.CanSetReadingStatus, Mode=OneWay}">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Button Content="设置状态" MinHeight="36" HorizontalAlignment="Stretch"
+                                    IsEnabled="{x:Bind ViewModel.CanSetReadingStatus, Mode=OneWay}">
                                 <Button.Flyout>
                                     <MenuFlyout>
                                         <MenuFlyoutItem Text="标记为待读" Command="{x:Bind ViewModel.MarkToReadCommand, Mode=OneWay}" />
@@ -394,8 +472,15 @@
                                     </MenuFlyout>
                                 </Button.Flyout>
                             </Button>
+                            <Button Grid.Column="1" Content="书架与标签" MinHeight="36" HorizontalAlignment="Stretch"
+                                    Click="OnOrganizeSelectedClick" />
+                            <Button Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0" MinHeight="36" HorizontalAlignment="Stretch"
+                                    Content="{x:Bind ViewModel.SelectedFollowButtonText, Mode=OneWay}"
+                                    Command="{x:Bind ViewModel.ToggleSelectedFollowCommand, Mode=OneWay}"
+                                    Visibility="{x:Bind ViewModel.CanFollowSelectedManga, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
                         </Grid>
-                        <Button Content="书架与标签" Click="OnOrganizeSelectedClick" />
+                        <TextBlock Text="{x:Bind ViewModel.SelectedMountSource, Mode=OneWay}" TextWrapping="Wrap"
+                                   Visibility="{x:Bind ViewModel.SelectedMountSource, Mode=OneWay, Converter={StaticResource StringToVisibilityConverter}}" />
                         <TextBlock Text="{x:Bind ViewModel.SelectedOrganizationText, Mode=OneWay}" TextWrapping="Wrap" />
                         <TextBlock Text="{x:Bind ViewModel.SelectedContinueReading, Mode=OneWay}"
                                    Visibility="{x:Bind ViewModel.SelectedContinueReading, Mode=OneWay, Converter={StaticResource StringToVisibilityConverter}}"
@@ -441,6 +526,7 @@
                             </Button>
                             <Button Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2"
                                     HorizontalAlignment="Stretch"
+                                    Visibility="{x:Bind ViewModel.CanWriteSelectedManga, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"
                                     Command="{x:Bind ViewModel.ExportCbzCommand, Mode=OneWay}"
                                     IsEnabled="{x:Bind ViewModel.IsExporting, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}">
                                 <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
@@ -450,6 +536,7 @@
                             </Button>
                             <Button Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2"
                                     HorizontalAlignment="Stretch"
+                                    Visibility="{x:Bind ViewModel.CanWriteSelectedManga, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"
                                     Command="{x:Bind ViewModel.ToggleFavoriteCommand, Mode=OneWay}">
                                 <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                                     <FontIcon Glyph="&#xE734;" FontSize="14" />
@@ -466,6 +553,7 @@
                                 </StackPanel>
                             </Button>
                             <Border Grid.Row="5" Grid.Column="0" Grid.ColumnSpan="2"
+                                    Visibility="{x:Bind ViewModel.CanWriteSelectedManga, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"
                                     Margin="0,4,0,0"
                                     Padding="10"
                                     CornerRadius="8"

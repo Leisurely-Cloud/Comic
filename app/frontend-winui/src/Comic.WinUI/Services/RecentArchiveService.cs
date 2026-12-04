@@ -38,14 +38,16 @@ public sealed class RecentArchiveService
     }
 
     /// <summary>Call only after the reader successfully opens an explicitly selected file.</summary>
-    public bool RecordOpened(string path)
+    public bool RecordOpened(string path, string? displayTitle = null)
     {
         var normalized = NormalizePath(path);
         if (normalized is null || Directory.Exists(normalized)) return false;
         lock (_gate)
         {
             var entries = _document.Entries.Where(entry => !SamePath(entry.FilePath, normalized)).ToList();
-            entries.Insert(0, new RecentArchiveEntry(normalized, DateTimeOffset.UtcNow));
+            var title = string.IsNullOrWhiteSpace(displayTitle) || displayTitle == Path.GetFileNameWithoutExtension(normalized)
+                ? null : displayTitle;
+            entries.Insert(0, new RecentArchiveEntry(normalized, DateTimeOffset.UtcNow) { DisplayTitle = title });
             return Save(new RecentArchiveDocument { Entries = entries.Take(MaxEntries).ToList() });
         }
     }
@@ -117,6 +119,9 @@ public sealed class RecentArchiveService
 
 public sealed record RecentArchiveEntry(string FilePath, DateTimeOffset LastOpenedAtUtc)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DisplayTitle { get; init; }
+
     [JsonIgnore]
-    public string Title => Path.GetFileNameWithoutExtension(FilePath);
+    public string Title => string.IsNullOrWhiteSpace(DisplayTitle) ? Path.GetFileNameWithoutExtension(FilePath) : DisplayTitle;
 }

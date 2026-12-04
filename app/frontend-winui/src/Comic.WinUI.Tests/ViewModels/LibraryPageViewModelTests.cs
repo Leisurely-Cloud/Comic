@@ -18,6 +18,7 @@ public sealed class LibraryPageViewModelTests
     private DownloadSchedulerService _scheduler = null!;
     private CbzExportService _exporter = null!;
     private LibraryPageViewModel _viewModel = null!;
+    private BackendClient _client = null!;
     private ApplicationSettingsService _settings = null!;
     private ReadingProgressService _progress = null!;
     private RecentArchiveService _recentArchives = null!;
@@ -41,9 +42,9 @@ public sealed class LibraryPageViewModelTests
         _library = TestServiceFactory.CreateLibrary(_libraryRoot);
         _scheduler = TestServiceFactory.CreateScheduler(_jm, _library);
         _exporter = TestServiceFactory.CreateExporter(_library);
-        var client = TestServiceFactory.CreateClient(_jm, _scheduler, _library, _exporter,
+        _client = TestServiceFactory.CreateClient(_jm, _scheduler, _library, _exporter,
             TestServiceFactory.CreateReader(_library), _settings, readingProgress: _progress);
-        _viewModel = new(client, new(client), _settings, _progress, recentArchives: _recentArchives);
+        _viewModel = new(_client, new(_client), _settings, _progress, recentArchives: _recentArchives);
     }
 
     [TestCleanup]
@@ -51,6 +52,63 @@ public sealed class LibraryPageViewModelTests
     {
         _scheduler.Dispose(); _exporter.Dispose(); _library.Dispose(); _jm.Dispose(); _http.Dispose();
         Directory.Delete(_directory, true);
+    }
+
+    [TestMethod]
+    public async Task QuickSearch_CombinesRecentLibraryBooksAndOfflineArchiveHistoryBeforeTheLimit()
+    {
+        var local = Path.Combine(_libraryRoot, "漫画00");
+        _progress.Save(local, "001_第一章", 4);
+        var archive = Path.Combine(_directory, "外置磁盘", "卷 007.cbz");
+        var archiveReadAt = DateTimeOffset.UnixEpoch.AddDays(1);
+        var historyPath = Path.Combine(_settings.SettingsDirectory, "recent-archives.json");
+        await File.WriteAllTextAsync(historyPath, System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Entries = new[] { new { FilePath = archive, DisplayTitle = "山间图志", LastOpenedAtUtc = archiveReadAt } },
+        }));
+        var history = new RecentArchiveService(_settings);
+        var lookup = new QuickLibrarySearch(_client, history, _progress);
+
+        var matches = await lookup.FindAsync("", CancellationToken.None);
+
+        Assert.AreEqual(22, matches.Total);
+        Assert.AreEqual(20, matches.Items.Count);
+        Assert.IsFalse(matches.LibraryUnavailable);
+        Assert.AreEqual(local, matches.Items[0].Path);
+        Assert.AreEqual("书库 · 第一章 · 第 5 页", matches.Items[0].Subtitle);
+        Assert.AreEqual(archive, matches.Items[1].Path);
+        Assert.AreEqual("山间图志", matches.Items[1].Title);
+        Assert.IsTrue(matches.Items[1].IsArchive);
+        Assert.IsFalse(File.Exists(archive));
+
+        _progress.Save(archive, "合集/番外", 8);
+        var byTitle = (await lookup.FindAsync("山间", CancellationToken.None)).Items.Single();
+        var byFileName = (await lookup.FindAsync("卷 007.CBZ", CancellationToken.None)).Items.Single();
+        Assert.AreEqual(byTitle, byFileName);
+        Assert.AreEqual("CBZ · 番外 · 第 9 页", byTitle.Subtitle);
+        Assert.AreEqual(_progress.Get(archive)?.UpdatedAtUtc, byTitle.LastReadAt);
+    }
+
+    [TestMethod]
+    public async Task QuickSearch_PreservesExactJmPriorityAndPropagatesCancellation()
+    {
+        var local = Path.Combine(_libraryRoot, "漫画00");
+        await File.WriteAllTextAsync(Path.Combine(local, "元数据.json"),
+            """{"manga_title":"下载漫画","manga_url":"https://18comic.vip/album/123456"}""");
+        var archive = Path.Combine(_directory, "JM123456 特别篇.zip");
+        Assert.IsTrue(_recentArchives.RecordOpened(archive, "特别篇"));
+        var lookup = new QuickLibrarySearch(_client, _recentArchives, _progress);
+
+        var results = await lookup.FindAsync("JM123456", CancellationToken.None);
+
+        Assert.AreEqual(2, results.Total);
+        Assert.AreEqual(local, results.Items[0].Path);
+        Assert.AreEqual(archive, results.Items[1].Path);
+        Assert.AreEqual("ZIP", results.Items[1].Subtitle);
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => lookup.FindAsync("", cancellation.Token));
     }
 
     [TestMethod]
@@ -71,6 +129,148 @@ public sealed class LibraryPageViewModelTests
         _viewModel.Items[0].IsMarked = true;
         await _viewModel.LoadAsync();
         Assert.IsTrue(_viewModel.Items.All(item => !item.IsMarked));
+    }
+
+    [TestMethod]
+    public async Task SmartShelves_CombineWithSearchAndFilterBeforePagination()
+    {
+        var downloaded = Path.Combine(_libraryRoot, "漫画00");
+        var reading = Path.Combine(_libraryRoot, "漫画01");
+        File.WriteAllText(Path.Combine(downloaded, "元数据.json"), """{"completed":true}""");
+        Assert.IsTrue(_progress.SetReadingStatus(reading, ReadingStatus.Reading));
+        Directory.SetCreationTime(downloaded, DateTime.Today.AddDays(-8));
+        _library.InvalidateLibraryCache();
+
+        _viewModel.SmartShelfIndex = (int)LibrarySmartShelf.DownloadedToRead;
+        await _viewModel.SearchAsync();
+        Assert.AreEqual(downloaded, _viewModel.Items.Single().RootDir);
+
+        _viewModel.SmartShelfIndex = (int)LibrarySmartShelf.ReadingIncomplete;
+        await _viewModel.SearchAsync();
+        Assert.AreEqual(reading, _viewModel.Items.Single().RootDir);
+
+        _viewModel.SmartShelfIndex = (int)LibrarySmartShelf.AddedThisWeek;
+        _viewModel.Keyword = "漫画0";
+        await _viewModel.SearchAsync();
+        Assert.AreEqual(9, _viewModel.Items.Count);
+        Assert.IsFalse(_viewModel.Items.Any(item => item.RootDir == downloaded));
+    }
+
+    [TestMethod]
+    public async Task Preview_UsesNaturalOrderAndLeavesReadingProgressUntouched()
+    {
+        var book = Path.Combine(_libraryRoot, "漫画00");
+        var chapter = Path.Combine(book, "001_第一章");
+        File.WriteAllBytes(Path.Combine(chapter, "009.jpg"), [9]);
+        File.WriteAllBytes(Path.Combine(chapter, "010.jpg"), [10]);
+        File.WriteAllBytes(Path.Combine(chapter, "100.jpg"), [100]);
+        using var cancellation = new CancellationTokenSource();
+
+        var pages = await _viewModel.GetPreviewPagesAsync(book, cancellation.Token);
+
+        CollectionAssert.AreEqual(new[] { "001.jpg", "009.jpg", "010.jpg" },
+            pages.Select(Path.GetFileName).ToArray());
+        CollectionAssert.AreEqual(new byte[] { 9 }, await _viewModel.GetPreviewImageAsync(pages[1], cancellation.Token));
+        Assert.IsNull(_progress.Get(book));
+    }
+
+    [TestMethod]
+    public async Task RulePreviewFiltersWholeLibraryAndDoesNotWriteUntilApplied()
+    {
+        var matching = PrepareRuleBook("漫画20", "林青");
+        var alreadyThere = PrepareRuleBook("漫画19", "林青");
+        var wrongAuthor = PrepareRuleBook("漫画00", "王亮");
+        var wrongStatus = PrepareRuleBook("漫画01", "林青");
+        var shelf = _viewModel.Organization.SaveShelf(null, "规则书架");
+        _viewModel.Organization.SetBooks([matching, wrongAuthor, wrongStatus], [], ["待整理"]);
+        _viewModel.Organization.SetBooks([alreadyThere], [shelf.Id], ["待整理"]);
+        foreach (var root in new[] { matching, alreadyThere, wrongAuthor })
+            Assert.IsTrue(_progress.SetReadingStatus(root, ReadingStatus.Reading));
+
+        var preview = await _client.PreviewShelfRuleAsync(new(shelf.Id, "林", "待整理", ReadingStatus.Reading));
+
+        Assert.AreEqual(matching, preview.Matches.Single().Root);
+        Assert.AreEqual(1, preview.AlreadyOnShelf);
+        Assert.IsEmpty(_viewModel.Organization.Get(matching).ShelfIds);
+        Assert.IsNull(_viewModel.Organization.GetRuleUndo());
+
+        Assert.AreEqual(1, await _client.ApplyShelfRuleAsync(preview));
+        CollectionAssert.AreEqual(new[] { shelf.Id }, _viewModel.Organization.Get(matching).ShelfIds);
+        CollectionAssert.AreEqual(new[] { "待整理" }, _viewModel.Organization.Get(matching).Tags);
+    }
+
+    [TestMethod]
+    public async Task StalePreviewIsRejectedBeforeWritingAnyMemberships()
+    {
+        var book = PrepareRuleBook("漫画20", "林青");
+        var shelf = _viewModel.Organization.SaveShelf(null, "待分类");
+        _viewModel.Organization.SetBooks([book], [], ["待整理"]);
+        var preview = await _client.PreviewShelfRuleAsync(new(shelf.Id, "", "待整理", null));
+
+        _viewModel.Organization.SetBooks([book], [], ["新标签"]);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => _client.ApplyShelfRuleAsync(preview));
+
+        Assert.IsEmpty(_viewModel.Organization.Get(book).ShelfIds);
+        Assert.IsNull(_viewModel.Organization.GetRuleUndo());
+    }
+
+    [TestMethod]
+    public async Task RuleUndoSurvivesRestartAndPreservesLaterManualEdits()
+    {
+        var first = PrepareRuleBook("漫画20", "林青");
+        var second = PrepareRuleBook("漫画19", "林青");
+        var alreadyThere = PrepareRuleBook("漫画18", "林青");
+        var organization = _viewModel.Organization;
+        var personal = organization.SaveShelf(null, "个人");
+        var target = organization.SaveShelf(null, "规则");
+        organization.SetBooks([first, second], [personal.Id], ["旧标签"]);
+        organization.SetBooks([alreadyThere], [target.Id], ["已归类"]);
+
+        var preview = await _client.PreviewShelfRuleAsync(new(target.Id, "林青", "", null));
+        Assert.AreEqual(2, await _client.ApplyShelfRuleAsync(preview));
+        organization.SetBooks([first], [personal.Id, target.Id], ["手动改过"]);
+
+        var restarted = new LibraryOrganizationService(_settings);
+        var undo = restarted.GetRuleUndo() ?? throw new AssertFailedException("没有保存撤销记录。");
+        Assert.AreEqual(1, undo.Count);
+        Assert.AreEqual(1, restarted.UndoRuleAssignment(undo.Id));
+        CollectionAssert.AreEquivalent(new[] { personal.Id, target.Id }, restarted.Get(first).ShelfIds);
+        CollectionAssert.AreEqual(new[] { "手动改过" }, restarted.Get(first).Tags);
+        CollectionAssert.AreEqual(new[] { personal.Id }, restarted.Get(second).ShelfIds);
+        CollectionAssert.AreEqual(new[] { "旧标签" }, restarted.Get(second).Tags);
+        CollectionAssert.AreEqual(new[] { target.Id }, restarted.Get(alreadyThere).ShelfIds);
+        Assert.IsNull(restarted.GetRuleUndo());
+    }
+
+    private string PrepareRuleBook(string directory, string author)
+    {
+        var book = Path.Combine(_libraryRoot, directory);
+        File.WriteAllText(Path.Combine(book, "元数据.json"),
+            System.Text.Json.JsonSerializer.Serialize(new { authors = new[] { author } }));
+        _library.InvalidateLibraryCache(book);
+        return book;
+    }
+
+    [TestMethod]
+    public async Task DownloadRefresh_ReusesUnchangedRowsAndPreservesSelectionAndMarks()
+    {
+        await _viewModel.LoadAsync();
+        var retained = _viewModel.Items[0];
+        var changed = _viewModel.Items[1];
+        retained.IsMarked = true;
+        changed.IsMarked = true;
+        _viewModel.SelectedItem = retained;
+
+        File.WriteAllText(Path.Combine(changed.RootDir, "元数据.json"), """{"completed":true}""");
+        _library.InvalidateLibraryCache(changed.RootDir);
+        await _viewModel.RefreshChangedItemsAsync(CancellationToken.None);
+
+        Assert.AreSame(retained, _viewModel.SelectedItem);
+        Assert.IsTrue(retained.IsMarked);
+        var replacement = _viewModel.Items.Single(item => item.RootDir == changed.RootDir);
+        Assert.AreNotSame(changed, replacement);
+        Assert.IsTrue(replacement.Completed);
+        Assert.IsTrue(replacement.IsMarked);
     }
 
     [TestMethod]

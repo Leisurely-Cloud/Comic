@@ -12,13 +12,20 @@ public enum DownloadPageNavigationTarget
 {
     Discovery,
     Tasks,
+    BatchImport,
 }
+
+internal sealed record DownloadTaskNavigation(string TaskId);
+internal sealed record DownloadBatchNavigation(IReadOnlyList<string> TaskIds);
 
 public sealed partial class DownloadPage : Page
 {
     public DownloadPageViewModel ViewModel { get; private set; } = null!;
     private string? _pendingUrl;
     private bool _showTasksOnLoad;
+    private bool _openBatchImportOnLoad;
+    private string? _pendingTaskId;
+    private IReadOnlyList<string>? _pendingBatchTaskIds;
 
     public DownloadPage()
     {
@@ -39,6 +46,17 @@ public sealed partial class DownloadPage : Page
         else if (e.Parameter is DownloadPageNavigationTarget target)
         {
             _showTasksOnLoad = target == DownloadPageNavigationTarget.Tasks;
+            _openBatchImportOnLoad = target == DownloadPageNavigationTarget.BatchImport;
+        }
+        else if (e.Parameter is DownloadBatchNavigation batch)
+        {
+            _showTasksOnLoad = true;
+            _pendingBatchTaskIds = batch.TaskIds;
+        }
+        else if (e.Parameter is DownloadTaskNavigation task)
+        {
+            _showTasksOnLoad = true;
+            _pendingTaskId = task.TaskId;
         }
 
         base.OnNavigatedTo(e);
@@ -59,8 +77,23 @@ public sealed partial class DownloadPage : Page
         {
             await ViewModel.InitializeCommand.ExecuteAsync(null);
 
+            if (_pendingBatchTaskIds is { } taskIds)
+            {
+                ViewModel.SetNotificationBatch(taskIds);
+                _pendingBatchTaskIds = null;
+            }
+            if (_pendingTaskId is { } taskId)
+            {
+                ViewModel.SelectTask(taskId);
+                _pendingTaskId = null;
+            }
             SetWorkspace(_showTasksOnLoad);
             _showTasksOnLoad = false;
+            if (_openBatchImportOnLoad)
+            {
+                _openBatchImportOnLoad = false;
+                await ShowBatchImportAsync();
+            }
 
             // If we have a pending URL, set it and resolve
             if (!string.IsNullOrWhiteSpace(_pendingUrl))

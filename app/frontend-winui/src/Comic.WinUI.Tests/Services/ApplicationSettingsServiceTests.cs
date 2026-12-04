@@ -22,6 +22,40 @@ public sealed class ApplicationSettingsServiceTests
     }
 
     [TestMethod]
+    public void QuickSetup_ShowsOnlyForNewProfilesAndRemembersSkip()
+    {
+        var data = Path.Combine(_container, "data");
+        var library = Path.Combine(_container, "library");
+        var settings = new ApplicationSettingsService(data, library);
+        Assert.IsTrue(settings.ShouldShowQuickSetup);
+        Assert.IsFalse(settings.AutomaticBackupsEnabled);
+
+        settings.CompleteQuickSetup();
+        Assert.IsFalse(settings.ShouldShowQuickSetup);
+        var reloaded = new ApplicationSettingsService(data, library);
+        Assert.IsFalse(reloaded.ShouldShowQuickSetup);
+        Assert.AreEqual(library, reloaded.StorageRoot);
+        Assert.AreEqual(2, reloaded.MaxConcurrentDownloadTasks);
+        Assert.IsFalse(reloaded.NotifyDownloadBatches);
+    }
+
+    [TestMethod]
+    public void QuickSetup_RecognizesLegacyProfilesAndStandaloneLibraryState()
+    {
+        var data = Path.Combine(_container, "data");
+        var library = Path.Combine(_container, "library");
+        Directory.CreateDirectory(data);
+        File.WriteAllText(Path.Combine(data, "app-settings.json.bak"), """{"MaxConcurrentDownloadTasks":7}""");
+
+        var settings = new ApplicationSettingsService(data, library);
+        Assert.IsFalse(settings.ShouldShowQuickSetup);
+        Assert.AreEqual(7, settings.MaxConcurrentDownloadTasks);
+
+        Directory.CreateDirectory(Path.Combine(library, ".comic_state"));
+        Assert.IsFalse(new ApplicationSettingsService(Path.Combine(_container, "other-data"), library).ShouldShowQuickSetup);
+    }
+
+    [TestMethod]
     public void DownloadPlan_NotifiesAfterNormalizedSettingsArePersisted()
     {
         var settings = new ApplicationSettingsService(_container);

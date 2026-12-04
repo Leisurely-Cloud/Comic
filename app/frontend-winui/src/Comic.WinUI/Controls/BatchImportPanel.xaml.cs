@@ -14,5 +14,7 @@ public sealed partial class BatchImportPanel : UserControl
         DataContext = viewModel;
     }
 
+    internal void FocusInput() => BatchInputBox.Focus(FocusState.Programmatic);
+
     private void OnOpenTasksClick(object sender, RoutedEventArgs e) => OpenTasksRequested?.Invoke(this, EventArgs.Empty);
 }

@@ -91,7 +91,8 @@ public partial class SettingsPageViewModel : ObservableObject
     public IReadOnlyList<SettingOption> MaxTaskOptions { get; } =
     [
         new("1", "1 个任务"), new("2", "2 个任务"), new("3", "3 个任务"),
-        new("4", "4 个任务"), new("6", "6 个任务"), new("8", "8 个任务"),
+        new("4", "4 个任务"), new("5", "5 个任务"), new("6", "6 个任务"),
+        new("7", "7 个任务"), new("8", "8 个任务"),
     ];
 
     public IReadOnlyList<SettingOption> SpeedLimitOptions { get; } =
@@ -123,6 +124,57 @@ public partial class SettingsPageViewModel : ObservableObject
 
     [ObservableProperty]
     public partial string DataMaintenanceStatus { get; set; } = string.Empty;
+
+    internal void RefreshQuickSetupChoices()
+    {
+        StorageRoot = _applicationSettings.StorageRoot;
+        SelectedMaxDownloadTasks = MaxTaskOptions.First(option => option.Key == _applicationSettings.MaxConcurrentDownloadTasks.ToString());
+        OnPropertyChanged(nameof(NotifyDownloadBatches));
+        OnPropertyChanged(nameof(DownloadNotificationStateText));
+        SettingsError = string.Empty;
+        SaveStatus = "快速设置已保存。";
+    }
+
+    public bool AutomaticBackupsEnabled
+    {
+        get => _applicationSettings.AutomaticBackupsEnabled;
+        set
+        {
+            try { _applicationSettings.UpdateAutomaticBackups(value); }
+            catch (Exception ex) { DataMaintenanceStatus = $"保存自动备份设置失败：{ex.Message}"; }
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(AutomaticBackupStateText));
+        }
+    }
+
+    public string AutomaticBackupStateText => AutomaticBackupsEnabled ? "开" : "关";
+    public string MinimizeToTrayStateText => MinimizeToTray ? "开" : "关";
+    public string DownloadNotificationStateText => NotifyDownloadBatches ? "开" : "关";
+    public string DownloadScheduleStateText => DownloadScheduleEnabled ? "开" : "关";
+
+    public bool MinimizeToTray
+    {
+        get => _applicationSettings.MinimizeToTray;
+        set
+        {
+            try { _applicationSettings.UpdateMinimizeToTray(value); }
+            catch (Exception ex) { SettingsError = $"保存托盘设置失败：{ex.Message}"; }
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MinimizeToTrayStateText));
+        }
+    }
+
+    public bool NotifyDownloadBatches
+    {
+        get => _applicationSettings.NotifyDownloadBatches;
+        set
+        {
+            try { _applicationSettings.UpdateNotifyDownloadBatches(value); }
+            catch (Exception ex) { SettingsError = $"保存通知设置失败：{ex.Message}"; }
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(DownloadNotificationStateText));
+        }
+    }
 
     public bool ResumeDownloadsOnStartup
     {
@@ -193,11 +245,15 @@ public partial class SettingsPageViewModel : ObservableObject
 
     [ObservableProperty] public partial SettingOption? SelectedMaxDownloadTasks { get; set; }
     [ObservableProperty] public partial SettingOption? SelectedSpeedLimit { get; set; }
-    [ObservableProperty] public partial bool DownloadScheduleEnabled { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DownloadScheduleStateText))]
+    public partial bool DownloadScheduleEnabled { get; set; }
     [ObservableProperty] public partial TimeSpan DownloadScheduleTime { get; set; } = TimeSpan.FromHours(2);
 
     [ObservableProperty]
     public partial bool CheckUpdatesOnStartup { get; set; }
+
+    public string AppVersionText => $"当前版本 v{_appUpdateService.CurrentVersion}";
 
     [ObservableProperty]
     public partial string AppUpdateStatus { get; set; } = "尚未检查更新。点击“立即检查”获取最新版本信息。";
@@ -483,8 +539,8 @@ public partial class SettingsPageViewModel : ObservableObject
             HasAppUpdateNotes = !string.IsNullOrWhiteSpace(AppUpdateNotes);
             CanDownloadAppUpdate = _availableUpdate.IsUpdateAvailable && !string.IsNullOrWhiteSpace(_availableUpdate.AssetDownloadUrl);
             AppUpdateStatus = _availableUpdate.IsUpdateAvailable
-                ? $"发现新版本 {_availableUpdate.LatestVersion}（当前 {_availableUpdate.CurrentVersion}）"
-                : $"当前 {_availableUpdate.CurrentVersion} 已是最新版本。";
+                ? $"发现新版本 {_availableUpdate.LatestVersion}"
+                : "已是最新版本。";
         }
         catch (Exception ex) { AppUpdateStatus = $"检查失败：{ex.Message}"; }
         finally { IsCheckingAppUpdate = false; }

@@ -47,6 +47,22 @@ public sealed class RecentArchiveServiceTests
     }
 
     [TestMethod]
+    public void RecordOpened_PreservesMetadataTitleByPathWithFilenameFallback()
+    {
+        var service = new RecentArchiveService(_settings);
+        var archive = Path.Combine(_root, "001.cbz");
+        Assert.IsTrue(service.RecordOpened(archive, "漫画书名"));
+
+        var reloaded = new RecentArchiveService(_settings);
+        var entry = reloaded.GetAll().Single();
+        Assert.AreEqual(archive, entry.FilePath);
+        Assert.AreEqual("漫画书名", entry.Title);
+
+        Assert.IsTrue(reloaded.RecordOpened(archive, "001"));
+        Assert.AreEqual("001", new RecentArchiveService(_settings).GetAll().Single().Title);
+    }
+
+    [TestMethod]
     public void RecordOpened_EvictsOldestAtCapAndGetAllDoesNotExposeMutableCache()
     {
         var service = new RecentArchiveService(_settings);

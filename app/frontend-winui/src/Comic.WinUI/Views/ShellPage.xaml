@@ -5,7 +5,11 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-    mc:Ignorable="d">
+    mc:Ignorable="d"
+    KeyboardAcceleratorPlacementMode="Hidden">
+    <Page.KeyboardAccelerators>
+        <KeyboardAccelerator Key="K" Modifiers="Control" Invoked="OnQuickLibraryShortcut" />
+    </Page.KeyboardAccelerators>
     <NavigationView x:Name="AppNavigationView"
                     Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
                     IsBackButtonVisible="Collapsed"
@@ -71,6 +75,13 @@
 
         <NavigationView.PaneFooter>
             <StackPanel Margin="8,0,8,12" Spacing="8">
+                <Button HorizontalAlignment="Stretch" Click="OnQuickLibraryClick"
+                        ToolTipService.ToolTip="快速找书 (Ctrl+K)" AutomationProperties.Name="快速找书">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE721;" FontSize="14" />
+                        <TextBlock Text="快速找书" Visibility="{x:Bind ViewModel.IsNavigationPaneOpen, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                    </StackPanel>
+                </Button>
                 <Border Visibility="{x:Bind ViewModel.HasShellError, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"
                         Style="{StaticResource CompactCardBorderStyle}">
                     <StackPanel Orientation="Horizontal" Spacing="8">

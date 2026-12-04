@@ -28,10 +28,10 @@
                            Style="{StaticResource PageDescriptionTextBlockStyle}" />
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <Button Content="恢复默认值"
+                <Button Content="恢复默认值" MinWidth="110" MinHeight="36"
                         Command="{x:Bind ViewModel.ResetCommand, Mode=OneWay}" />
                 <Button Style="{StaticResource AccentButtonStyle}"
-                        MinWidth="110"
+                        MinWidth="110" MinHeight="36"
                         Command="{x:Bind ViewModel.SaveCommand, Mode=OneWay}"
                         IsEnabled="{x:Bind ViewModel.IsSaving, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}">
                     <StackPanel Orientation="Horizontal" Spacing="7">
@@ -155,6 +155,24 @@
 
                 <StackPanel x:Name="GeneralSection" Spacing="8">
                     <TextBlock Text="常规设置" Style="{StaticResource SectionHeaderTextBlockStyle}" />
+
+                    <Border Style="{StaticResource SettingsRowBorderStyle}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="40" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon Glyph="&#xE713;" FontSize="22" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="快速设置" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="集中设置下载目录、同时下载的任务数和完成通知。"
+                                           Style="{StaticResource PageDescriptionTextBlockStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button Grid.Column="2" Content="打开快速设置" Click="OnQuickSetupClick"
+                                    VerticalAlignment="Center" HorizontalAlignment="Right" />
+                        </Grid>
+                    </Border>
 
                     <Border Style="{StaticResource SettingsRowBorderStyle}">
                         <Grid ColumnSpacing="16">
@@ -300,8 +318,72 @@
                             <FontIcon Grid.Column="0" Glyph="&#xE823;" FontSize="22" VerticalAlignment="Center" />
                             <StackPanel Grid.Column="1" Spacing="2"><TextBlock Text="定时下载" FontSize="16" FontWeight="SemiBold"/><TextBlock Text="新建和重试任务等待到指定时间；保存修改会重排定时等待任务，关闭后立即进入下载队列。" Style="{StaticResource PageDescriptionTextBlockStyle}"/></StackPanel>
                             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
-                                <ToggleSwitch IsOn="{x:Bind ViewModel.DownloadScheduleEnabled, Mode=TwoWay}" OffContent="关闭" OnContent="启用" />
                                 <TimePicker Time="{x:Bind ViewModel.DownloadScheduleTime, Mode=TwoWay}" ClockIdentifier="24HourClock" />
+                                <StackPanel Orientation="Horizontal" Spacing="12"
+                                            HorizontalAlignment="Right" VerticalAlignment="Center">
+                                    <TextBlock Text="{x:Bind ViewModel.DownloadScheduleStateText, Mode=OneWay}" VerticalAlignment="Center" />
+                                    <ToggleSwitch AutomationProperties.Name="定时下载" IsOn="{x:Bind ViewModel.DownloadScheduleEnabled, Mode=TwoWay}"
+                                                  OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource SettingsRowBorderStyle}">
+                        <Grid ColumnSpacing="16" RowSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="40" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <FontIcon Glyph="&#xE7C4;" FontSize="22" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2">
+                                <TextBlock Text="最小化到托盘" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="最小化后继续下载，点击托盘图标返回任务页。"
+                                           Style="{StaticResource PageDescriptionTextBlockStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12"
+                                        HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind ViewModel.MinimizeToTrayStateText, Mode=OneWay}" VerticalAlignment="Center" />
+                                <ToggleSwitch AutomationProperties.Name="最小化到托盘" IsOn="{x:Bind ViewModel.MinimizeToTray, Mode=TwoWay}"
+                                              OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" />
+                            </StackPanel>
+                            <FontIcon Grid.Row="1" Glyph="&#xE7ED;" FontSize="22" VerticalAlignment="Center" />
+                            <StackPanel Grid.Row="1" Grid.Column="1" Spacing="2">
+                                <TextBlock Text="下载完成通知" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="本批任务结束后汇总一次。点击通知查看下载任务。"
+                                           Style="{StaticResource PageDescriptionTextBlockStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Spacing="12"
+                                        HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind ViewModel.DownloadNotificationStateText, Mode=OneWay}" VerticalAlignment="Center" />
+                                <ToggleSwitch AutomationProperties.Name="下载完成通知" IsOn="{x:Bind ViewModel.NotifyDownloadBatches, Mode=TwoWay}"
+                                              OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource SettingsRowBorderStyle}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="40" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon Glyph="&#xE765;" FontSize="22" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="批量导入快捷键" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="软件运行时，可在其他窗口用快捷键打开批量导入。"
+                                           Style="{StaticResource PageDescriptionTextBlockStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                <TextBlock x:Name="BatchImportShortcutStatus" Text="未设置" VerticalAlignment="Center" />
+                                <Button Content="设置…" Click="OnBatchImportShortcutClick"
+                                        AutomationProperties.Name="设置批量导入快捷键" />
                             </StackPanel>
                         </Grid>
                     </Border>
@@ -422,6 +504,54 @@
                     <TextBlock Text="数据与维护" Style="{StaticResource SectionHeaderTextBlockStyle}" />
 
                     <Border Style="{StaticResource SettingsRowBorderStyle}">
+                        <Grid ColumnSpacing="16" RowSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="40" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <FontIcon Glyph="&#xE823;" FontSize="22" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="自动备份" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="应用运行时每天备份一次，下载空闲后执行。每个书库保留最近 7 份。"
+                                           Style="{StaticResource PageDescriptionTextBlockStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12"
+                                        HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind ViewModel.AutomaticBackupStateText, Mode=OneWay}" VerticalAlignment="Center" />
+                                <ToggleSwitch IsOn="{x:Bind ViewModel.AutomaticBackupsEnabled, Mode=TwoWay}"
+                                              AutomationProperties.Name="自动备份" OnContent="" OffContent=""
+                                              MinWidth="0" HorizontalAlignment="Right" />
+                            </StackPanel>
+                            <Button Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Content="打开自动备份目录"
+                                    Click="OnOpenAutomaticBackupFolderClick" />
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource SettingsRowBorderStyle}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="40" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon Glyph="&#xE9D9;" FontSize="22" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="脱敏诊断包" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="导出应用与系统版本、队列状态和错误类别统计，可用于反馈问题。"
+                                           Style="{StaticResource PageDescriptionTextBlockStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button Grid.Column="2" Content="导出诊断包" Click="OnExportDiagnosticsClick"
+                                    VerticalAlignment="Center" HorizontalAlignment="Right"
+                                    IsEnabled="{x:Bind ViewModel.IsDataMaintenanceBusy, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}" />
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource SettingsRowBorderStyle}">
                         <Grid ColumnSpacing="16">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="40" />
@@ -484,6 +614,7 @@
                             <FontIcon Grid.Column="0" Glyph="&#xE895;" FontSize="22" VerticalAlignment="Center" />
                             <StackPanel Grid.Column="1" Spacing="2">
                                 <TextBlock Text="软件更新" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="{x:Bind ViewModel.AppVersionText}" />
                                 <TextBlock Text="从 GitHub Release 检查并下载新版安装包；不会静默安装或自动重启。"
                                            Style="{StaticResource PageDescriptionTextBlockStyle}" TextWrapping="Wrap" />
                             </StackPanel>

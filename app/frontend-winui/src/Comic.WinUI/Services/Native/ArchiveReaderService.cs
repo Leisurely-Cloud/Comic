@@ -6,7 +6,7 @@ using Comic.WinUI.Models;
 namespace Comic.WinUI.Services.Native;
 
 /// <summary>只读、按页读取用户明确打开的 ZIP/CBZ；图片令牌只在当前授权会话内有效。</summary>
-public sealed class ArchiveReaderService
+public sealed partial class ArchiveReaderService
 {
     private const string ImageTokenPrefix = "comic-archive://";
     private static readonly uint[] CrcTable = CreateCrcTable();
@@ -152,13 +152,7 @@ public sealed class ArchiveReaderService
                         throw new InvalidDataException("压缩包中的图片大小异常或数据校验失败，已停止读取。");
                 }
                 // CRC uses only this page's bytes; release the shared ZIP stream before this CPU work.
-                var crc = uint.MaxValue;
-                for (var index = 0; index < bytes.Length; index++)
-                {
-                    if ((index & 0xffff) == 0) cancellationToken.ThrowIfCancellationRequested();
-                    crc = CrcTable[(crc ^ bytes[index]) & 0xff] ^ (crc >> 8);
-                }
-                if ((crc ^ uint.MaxValue) != page.Crc32)
+                if (ComputeCrc32(bytes, cancellationToken) != page.Crc32)
                 {
                     throw new InvalidDataException("压缩包中的图片大小异常或数据校验失败，已停止读取。");
                 }
@@ -188,11 +182,19 @@ public sealed class ArchiveReaderService
             var chapters = new Dictionary<string, List<ArchivePage>>(StringComparer.Ordinal);
             var pages = new Dictionary<int, ArchivePage>();
             long totalBytes = 0;
+            int? comicInfoIndex = null;
+            var duplicateComicInfo = false;
             for (var index = 0; index < entries.Count; index++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var entry = entries[index];
                 var name = NormalizeEntryName(entry.FullName);
+                if (string.Equals(name, "ComicInfo.xml", StringComparison.OrdinalIgnoreCase))
+                {
+                    duplicateComicInfo |= comicInfoIndex is not null;
+                    comicInfoIndex = index;
+                    continue;
+                }
                 if (name is null || !ImageExtensions.Contains(Path.GetExtension(name))) continue;
                 if (directory.Entries[index].Encrypted) throw UnsupportedArchive();
                 if (entry.Length <= 0) throw new InvalidDataException("压缩包中包含空图片，请检查或重新获取文件。");
@@ -210,7 +212,11 @@ public sealed class ArchiveReaderService
             cancellationToken.ThrowIfCancellationRequested();
             if (pages.Count == 0) throw new InvalidDataException("压缩包中没有可阅读的图片，支持 JPG、PNG、WebP、GIF 和 BMP。");
             foreach (var chapter in chapters.Values) chapter.Sort((left, right) => NaturalNameComparer.Instance.Compare(left.Name, right.Name));
-            var session = new ArchiveSession(Guid.NewGuid().ToString("N"), path, file.Length, lastWrite, chapters, pages, cache, directory.FooterRecords);
+            var comicInfo = !duplicateComicInfo && comicInfoIndex is { } infoIndex
+                ? ReadComicInfo(cache, file, infoIndex, directory.Entries[infoIndex], cancellationToken)
+                : null;
+            var session = new ArchiveSession(Guid.NewGuid().ToString("N"), path, file.Length, lastWrite, chapters, pages, cache,
+                directory.FooterRecords, comicInfo);
             cache = null;
             return session;
         }
@@ -413,11 +419,13 @@ public sealed class ArchiveReaderService
 
     private static ReaderChaptersResponse CopyChapters(ArchiveSession session) => new()
     {
-        MangaTitle = Path.GetFileNameWithoutExtension(session.Path),
+        MangaTitle = session.ComicInfo?.Series ?? session.ComicInfo?.Title ?? Path.GetFileNameWithoutExtension(session.Path),
         Chapters = session.Chapters.OrderBy(pair => pair.Key, NaturalNameComparer.Instance).Select((pair, index) => new ReaderChapterDto
         {
             DirName = pair.Key,
-            Title = pair.Key == "/" ? "根目录" : pair.Key,
+            Title = session.Chapters.Count == 1 && session.ComicInfo is { Series: { } series, Title: { } title } && title != series
+                ? title
+                : pair.Key == "/" ? "根目录" : pair.Key,
             Order = index + 1,
             ImageCount = pair.Value.Count,
         }).ToList(),
@@ -464,7 +472,7 @@ public sealed class ArchiveReaderService
     }
     private sealed record ArchiveSession(string Id, string Path, long Length, DateTime LastWriteUtc,
         Dictionary<string, List<ArchivePage>> Chapters, Dictionary<int, ArchivePage> Pages, ArchiveReadCache Cache,
-        List<ArchiveFingerprint> FooterRecords);
+        List<ArchiveFingerprint> FooterRecords, ArchiveComicInfo? ComicInfo);
 
     private sealed class OpenRequest : IDisposable
     {

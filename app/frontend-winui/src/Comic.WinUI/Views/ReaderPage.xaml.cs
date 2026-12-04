@@ -7,7 +7,6 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
-using Microsoft.UI.Windowing;
 
 namespace Comic.WinUI.Views;
 
@@ -19,11 +18,9 @@ public sealed partial class ReaderPage : Page
     private readonly Dictionary<UIElement, ReaderStripImageItemViewModel> _stripItemsByElement = [];
     private bool _stripChapterAdvancePending;
     private bool _stripZoomInProgress;
-    private OverlappedPresenter? _windowedPresenter;
-    private Windows.Graphics.RectInt32 _windowedBounds;
-    private bool _wasWindowMaximized;
+    private int _compactStripZoomPercent = 100;
+    private int ActiveStripZoomPercent => IsCompactReader ? _compactStripZoomPercent : ViewModel.StripZoomPercent;
     private bool _shortcutDialogOpen;
-    private bool IsFullscreen => ((App)Application.Current).MainWindow?.AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
 
     public ReaderPage()
     {
@@ -60,8 +57,8 @@ public sealed partial class ReaderPage : Page
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
-        RestoreWindowedMode();
         SaveCurrentReadingPosition();
+        RestoreWindowedMode(restoreStrip: false);
         ViewModel.StripPositionRestoreRequested -= OnStripPositionRestoreRequested;
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.Deactivate();
@@ -278,14 +275,14 @@ public sealed partial class ReaderPage : Page
             return;
         }
 
-        StripImageRepeater.Width = CalculateStripContentWidth(ViewModel.StripZoomPercent);
+        StripImageRepeater.Width = CalculateStripContentWidth(ActiveStripZoomPercent);
     }
 
     private void ChangeStripZoom(int delta, Windows.Foundation.Point anchor)
     {
         if (delta == 0) return;
 
-        var oldPercent = ViewModel.StripZoomPercent;
+        var oldPercent = ActiveStripZoomPercent;
         var oldWidth = StripImageRepeater.ActualWidth > 0
             ? StripImageRepeater.ActualWidth
             : CalculateStripContentWidth(oldPercent);
@@ -298,12 +295,17 @@ public sealed partial class ReaderPage : Page
             : 0.5;
         var oldVerticalOffset = StripScrollViewer.VerticalOffset;
 
-        ViewModel.ChangeStripZoom(delta);
-        if (oldPercent == ViewModel.StripZoomPercent) return;
+        if (IsCompactReader)
+            _compactStripZoomPercent = ApplicationSettingsService.NormalizeStripZoom(oldPercent + delta);
+        else
+            ViewModel.ChangeStripZoom(delta);
 
-        var scale = ViewModel.StripZoomPercent / (double)oldPercent;
+        var zoomPercent = ActiveStripZoomPercent;
+        if (oldPercent == zoomPercent) return;
+
+        var scale = zoomPercent / (double)oldPercent;
         UpdateStripContentWidth();
-        var newWidth = CalculateStripContentWidth(ViewModel.StripZoomPercent);
+        var newWidth = CalculateStripContentWidth(zoomPercent);
         _stripZoomInProgress = true;
         DispatcherQueue.TryEnqueue(() =>
         {
@@ -343,44 +345,6 @@ public sealed partial class ReaderPage : Page
 
     private void OnReaderModeChanged(object sender, SelectionChangedEventArgs e) =>
         OnReaderModeToggled(sender, e);
-
-    private void OnFullscreenClick(object sender, RoutedEventArgs e) => ToggleFullscreen();
-
-    private void ToggleFullscreen()
-    {
-        var window = ((App)Application.Current).MainWindow;
-        if (window is null) return;
-        if (IsFullscreen)
-        {
-            RestoreWindowedMode();
-            return;
-        }
-        if (window.AppWindow.Presenter is not OverlappedPresenter presenter) return;
-        _windowedPresenter = presenter;
-        _wasWindowMaximized = presenter.State == OverlappedPresenterState.Maximized;
-        var position = window.AppWindow.Position;
-        var size = window.AppWindow.Size;
-        _windowedBounds = new(position.X, position.Y, size.Width, size.Height);
-        window.AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
-    }
-
-    private void RestoreWindowedMode()
-    {
-        var window = ((App)Application.Current).MainWindow;
-        if (window is null || !IsFullscreen) return;
-        window.AppWindow.SetPresenter(_windowedPresenter ?? OverlappedPresenter.Create());
-        if (window.AppWindow.Presenter is OverlappedPresenter presenter)
-        {
-            if (_wasWindowMaximized) presenter.Maximize();
-            else
-            {
-                presenter.Restore();
-                if (_windowedBounds.Width > 0 && _windowedBounds.Height > 0)
-                    window.AppWindow.MoveAndResize(_windowedBounds);
-            }
-        }
-        _windowedPresenter = null;
-    }
 
     private async void OnShortcutSettingsClick(object sender, RoutedEventArgs e)
     {
@@ -431,21 +395,8 @@ public sealed partial class ReaderPage : Page
         if (args.Index < 0 || args.Index >= ViewModel.StripImages.Count) return;
 
         var item = ViewModel.StripImages[args.Index];
-        if (args.Element is Grid container)
-        {
-            container.MinHeight = ReaderLayoutCalculator.StripItemMinHeight(item.Image is not null);
-        }
         _stripItemsByElement[args.Element] = item;
         _ = ViewModel.LoadStripImageAsync(item);
-    }
-
-    private void OnStripImageOpened(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Image { Parent: Grid container }) return;
-
-        container.MinHeight = ReaderLayoutCalculator.StripItemMinHeight(true);
-        container.InvalidateMeasure();
-        StripImageRepeater.InvalidateMeasure();
     }
 
     private void OnStripElementClearing(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
@@ -469,6 +420,7 @@ public sealed partial class ReaderPage : Page
         if (sender is not ScrollViewer scrollViewer ||
             !ViewModel.IsStripMode ||
             _stripZoomInProgress ||
+            _stripWindowChangePending ||
             e.IsIntermediate)
         {
             return;
@@ -495,7 +447,7 @@ public sealed partial class ReaderPage : Page
 
         if (ViewModel.IsStripMode)
         {
-            SaveCurrentStripPosition();
+            if (!_stripWindowChangePending) SaveCurrentStripPosition();
         }
         else
         {
@@ -543,20 +495,24 @@ public sealed partial class ReaderPage : Page
 
     private void OnStripPositionRestoreRequested(int index)
     {
-        if (index <= 0) return;
+        QueueStripWindowRestore((ViewModel.SelectedChapter, index));
+    }
 
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+    private void BringStripPageIntoView(int index)
+    {
+        if (!ViewModel.IsStripMode || index < 0 || index >= ViewModel.StripImages.Count) return;
+        if (index == 0)
         {
-            if (!ViewModel.IsStripMode || index >= ViewModel.StripImages.Count) return;
-
-            UpdateStripContentWidth();
-            StripImageRepeater.UpdateLayout();
-            var element = StripImageRepeater.GetOrCreateElement(index);
-            element.StartBringIntoView(new BringIntoViewOptions
-            {
-                AnimationDesired = false,
-                VerticalAlignmentRatio = 0,
-            });
+            StripScrollViewer.ChangeView(null, 0, null, true);
+            return;
+        }
+        UpdateStripContentWidth();
+        StripImageRepeater.UpdateLayout();
+        var element = StripImageRepeater.GetOrCreateElement(index);
+        element.StartBringIntoView(new BringIntoViewOptions
+        {
+            AnimationDesired = false,
+            VerticalAlignmentRatio = 0,
         });
     }
 
@@ -585,6 +541,9 @@ public sealed partial class ReaderPage : Page
         e.Handled = true;
         switch (action)
         {
+            case ReaderKeyAction.Previous when IsCompactReader:
+                await TurnCompactPageAsync(previous: true);
+                break;
             case ReaderKeyAction.Previous:
                 if (ViewModel.IsStripMode)
                 {
@@ -594,6 +553,9 @@ public sealed partial class ReaderPage : Page
                 {
                     await ViewModel.PreviousImageCommand.ExecuteAsync(null);
                 }
+                break;
+            case ReaderKeyAction.Next when IsCompactReader:
+                await TurnCompactPageAsync(previous: false);
                 break;
             case ReaderKeyAction.Next:
                 if (ViewModel.IsStripMode)
@@ -613,6 +575,9 @@ public sealed partial class ReaderPage : Page
                 break;
             case ReaderKeyAction.Fullscreen:
                 ToggleFullscreen();
+                break;
+            case ReaderKeyAction.Back when IsCompactReader:
+                RestoreWindowedMode();
                 break;
             case ReaderKeyAction.Back:
                 if (Frame.CanGoBack)

@@ -35,8 +35,11 @@ public sealed partial class TaskListPanel : UserControl
         SetHistoryView(false);
     }
 
+    private void OnShowAllTasksClick(object sender, RoutedEventArgs e) => ViewModel?.SetNotificationBatch(null);
+
     private void OnHistoryTabClick(object sender, RoutedEventArgs e)
     {
+        if (ViewModel?.IsShowingNotificationBatch == true) ViewModel.SetNotificationBatch(null);
         SetHistoryView(true);
     }
 
@@ -45,6 +48,7 @@ public sealed partial class TaskListPanel : UserControl
         CurrentTasksTab.IsChecked = !isHistory;
         HistoryTab.IsChecked = isHistory;
         TaskListView.Visibility = isHistory ? Visibility.Collapsed : Visibility.Visible;
+        TaskFiltersPanel.Visibility = TaskListView.Visibility;
         HistoryView.Visibility = isHistory ? Visibility.Visible : Visibility.Collapsed;
         TaskCountLabel.Visibility = isHistory ? Visibility.Collapsed : Visibility.Visible;
         HistoryCountLabel.Visibility = isHistory ? Visibility.Visible : Visibility.Collapsed;
@@ -96,7 +100,7 @@ public sealed partial class TaskListPanel : UserControl
 
     private async void OnBatchDeleteClick(object sender, RoutedEventArgs e)
     {
-        if (ViewModel is null || !ViewModel.HasSelectedTasks)
+        if (ViewModel is null || !ViewModel.CanModifySelectedTasks)
         {
             return;
         }

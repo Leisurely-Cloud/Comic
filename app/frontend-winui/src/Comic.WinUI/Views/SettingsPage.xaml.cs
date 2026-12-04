@@ -23,6 +23,7 @@ public sealed partial class SettingsPage : Page
     {
         ViewModel = ((App)Application.Current).Services.GetRequiredService<SettingsPageViewModel>();
         Bindings.Update();
+        RefreshBatchShortcutStatus();
         base.OnNavigatedTo(e);
     }
 
@@ -47,23 +48,16 @@ public sealed partial class SettingsPage : Page
     {
         try
         {
-            var window = ((App)Application.Current).MainWindow;
-            if (window is null)
+            if (((App)Application.Current).MainWindow is not MainWindow window)
             {
                 ViewModel.SettingsError = "无法获取当前窗口。";
                 return;
             }
 
-            var picker = new FolderPicker
-            {
-                SuggestedStartLocation = PickerLocationId.Downloads,
-            };
-            picker.FileTypeFilter.Add("*");
-            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(window));
-            var folder = await picker.PickSingleFolderAsync();
+            var folder = await window.PickDownloadFolderAsync();
             if (folder is not null)
             {
-                ViewModel.StorageRoot = folder.Path;
+                ViewModel.StorageRoot = folder;
                 ViewModel.SettingsError = string.Empty;
                 ViewModel.SaveStatus = "已选择新目录，点击“保存设置”后生效。";
             }
@@ -72,6 +66,16 @@ public sealed partial class SettingsPage : Page
         {
             ViewModel.SettingsError = $"选择目录失败: {ex.Message}";
         }
+    }
+
+    private async void OnQuickSetupClick(object sender, RoutedEventArgs e)
+    {
+        if (((App)Application.Current).MainWindow is not MainWindow window) return;
+        try
+        {
+            if (await window.ShowQuickSetupAsync(XamlRoot)) ViewModel.RefreshQuickSetupChoices();
+        }
+        catch (Exception ex) { ViewModel.SettingsError = $"无法打开快速设置：{ex.Message}"; }
     }
 
     private void OnSectionNavigationClick(object sender, RoutedEventArgs e)
@@ -147,6 +151,44 @@ public sealed partial class SettingsPage : Page
     }
 
     private nint PickerWindowHandle => WindowNative.GetWindowHandle(((App)Application.Current).MainWindow!);
+
+    private async void OnOpenAutomaticBackupFolderClick(object sender, RoutedEventArgs e)
+    {
+        await RunMaintenanceAsync(service =>
+        {
+            var path = service.AutomaticBackupDirectory;
+            if (Directory.Exists(path))
+            {
+                using var process = System.Diagnostics.Process.Start(
+                    new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+                ViewModel.DataMaintenanceStatus = "已打开当前书库的自动备份目录。";
+            }
+            else
+            {
+                ViewModel.DataMaintenanceStatus = "当前书库还没有自动备份。开启后，应用会在下载空闲时创建。";
+            }
+            return Task.CompletedTask;
+        });
+    }
+
+    private async void OnExportDiagnosticsClick(object sender, RoutedEventArgs e)
+    {
+        await RunMaintenanceAsync(async _ =>
+        {
+            var picker = new FileSavePicker
+            {
+                SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
+                SuggestedFileName = $"Comic-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}",
+            };
+            picker.FileTypeChoices.Add("漫画下载器诊断包", new List<string> { ".zip" });
+            InitializeWithWindow.Initialize(picker, PickerWindowHandle);
+            var file = await picker.PickSaveFileAsync();
+            if (file is null) { ViewModel.DataMaintenanceStatus = "已取消导出诊断包。"; return; }
+            var diagnostics = ((App)Application.Current).Services.GetRequiredService<DiagnosticArchiveService>();
+            await Task.Run(() => diagnostics.Export(file.Path));
+            ViewModel.DataMaintenanceStatus = $"诊断包已导出：{file.Path}";
+        });
+    }
 
     private async void OnExportDataBackupClick(object sender, RoutedEventArgs e)
     {

@@ -36,7 +36,7 @@
         </Grid.RowDefinitions>
 
         <!-- Top bar: back + manga title -->
-        <Border Grid.Row="0" Padding="16,10"
+        <Border x:Name="NormalReaderHeader" Grid.Row="0" Padding="16,10"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="0,0,0,1">
@@ -73,13 +73,32 @@
                             </MenuFlyout>
                         </Button.Flyout>
                     </Button>
+                    <Button Content="小窗" Click="OnCompactReaderClick" ToolTipService.ToolTip="缩小阅读器并置顶" />
                     <Button Content="全屏" Click="OnFullscreenClick" />
                 </StackPanel>
             </Grid>
         </Border>
 
+        <Border x:Name="CompactReaderHeader" Grid.Row="0" Padding="12,6" Visibility="Collapsed"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{x:Bind ViewModel.MangaTitle, Mode=OneWay}" VerticalAlignment="Center"
+                           Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                <ToggleButton x:Name="CompactReaderPin" Grid.Column="1" Content="置顶"
+                              IsChecked="True" Click="OnCompactReaderPinClick" />
+                <Button Grid.Column="2" Content="恢复窗口" Click="OnCompactReaderClick"
+                        ToolTipService.ToolTip="恢复原窗口 (Esc)" />
+            </Grid>
+        </Border>
+
         <!-- Chapter bar: chapter selector + page info -->
-        <Border Grid.Row="1" Padding="16,8"
+        <Border x:Name="NormalChapterBar" Grid.Row="1" Padding="16,8"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="0,0,0,1">
@@ -161,11 +180,12 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <Button Grid.Column="0" VerticalAlignment="Center" Margin="8,0,0,0"
-                    Click="OnPreviousImageClick"
-                    Visibility="{x:Bind ViewModel.HasPreviousImageOrChapter, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
-                <FontIcon Glyph="&#xE76B;" FontSize="24" />
-            </Button>
+            <Grid x:Name="NormalPreviousArrow" Grid.Column="0">
+                <Button VerticalAlignment="Center" Margin="8,0,0,0" Click="OnPreviousImageClick"
+                        Visibility="{x:Bind ViewModel.HasPreviousImageOrChapter, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <FontIcon Glyph="&#xE76B;" FontSize="24" />
+                </Button>
+            </Grid>
 
             <ScrollViewer x:Name="PagedScrollViewer" Grid.Column="1"
                           HorizontalScrollMode="Auto"
@@ -190,11 +210,12 @@
                 </Grid>
             </ScrollViewer>
 
-            <Button Grid.Column="2" VerticalAlignment="Center" Margin="0,0,8,0"
-                    Click="OnNextImageClick"
-                    Visibility="{x:Bind ViewModel.HasNextImageOrChapter, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
-                <FontIcon Glyph="&#xE76C;" FontSize="24" />
-            </Button>
+            <Grid x:Name="NormalNextArrow" Grid.Column="2">
+                <Button VerticalAlignment="Center" Margin="0,0,8,0" Click="OnNextImageClick"
+                        Visibility="{x:Bind ViewModel.HasNextImageOrChapter, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <FontIcon Glyph="&#xE76C;" FontSize="24" />
+                </Button>
+            </Grid>
 
         </Grid>
 
@@ -219,13 +240,12 @@
                 <ItemsRepeater.ItemTemplate>
                     <DataTemplate x:DataType="viewModels:ReaderStripImageItemViewModel"
                                   xmlns:viewModels="using:Comic.WinUI.ViewModels">
-                        <Grid MinHeight="480"
+                        <Grid MinHeight="{x:Bind DisplayMinimumHeight, Mode=OneWay}"
                               HorizontalAlignment="Stretch">
                             <Image Source="{x:Bind Image, Mode=OneWay}"
                                    Stretch="Uniform"
                                    HorizontalAlignment="Stretch"
-                                   VerticalAlignment="Top"
-                                   ImageOpened="OnStripImageOpened" />
+                                   VerticalAlignment="Top" />
                             <ProgressRing Width="40" Height="40"
                                           IsActive="{x:Bind IsLoading, Mode=OneWay}"
                                           HorizontalAlignment="Center"
@@ -282,28 +302,48 @@
         </StackPanel>
 
         <!-- Bottom bar: page navigation -->
-        <Border Grid.Row="3" Padding="16,10"
+        <Grid x:Name="NormalReaderFooter" Grid.Row="3">
+            <Border Padding="16,10"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,0,0"
+                    Visibility="{x:Bind ViewModel.IsStripMode, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="{x:Bind ViewModel.SelectedChapter.Title, Mode=OneWay}"
+                               VerticalAlignment="Center" Opacity="0.7"
+                               TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" />
+                    <Button Grid.Column="1" Content="上一张" Click="OnPreviousImageClick"
+                            IsEnabled="{x:Bind ViewModel.HasPreviousImageOrChapter, Mode=OneWay}" />
+                    <TextBlock Grid.Column="2" Text="{x:Bind ViewModel.PageIndicator, Mode=OneWay}"
+                               VerticalAlignment="Center" MinWidth="70" TextAlignment="Center"
+                               Style="{StaticResource BodyStrongTextBlockStyle}" />
+                    <Button Grid.Column="3" Content="下一张" Click="OnNextImageClick"
+                            IsEnabled="{x:Bind ViewModel.HasNextImageOrChapter, Mode=OneWay}" />
+                </Grid>
+            </Border>
+        </Grid>
+
+        <Border x:Name="CompactReaderFooter" Grid.Row="3" Padding="8,6" Visibility="Collapsed"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="0,1,0,0"
-                Visibility="{x:Bind ViewModel.IsStripMode, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}">
-            <Grid ColumnSpacing="12">
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnSpacing="8">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="0" Text="{x:Bind ViewModel.SelectedChapter.Title, Mode=OneWay}"
-                           VerticalAlignment="Center" Opacity="0.7"
-                           TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" />
-                <Button Grid.Column="1" Content="上一张" Click="OnPreviousImageClick"
+                <Button Content="上一页" Click="OnCompactPreviousClick"
                         IsEnabled="{x:Bind ViewModel.HasPreviousImageOrChapter, Mode=OneWay}" />
-                <TextBlock Grid.Column="2" Text="{x:Bind ViewModel.PageIndicator, Mode=OneWay}"
-                           VerticalAlignment="Center" MinWidth="70" TextAlignment="Center"
-                           Style="{StaticResource BodyStrongTextBlockStyle}" />
-                <Button Grid.Column="3" Content="下一张" Click="OnNextImageClick"
+                <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.PageIndicator, Mode=OneWay}"
+                           VerticalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <Button Grid.Column="2" Content="下一页" Click="OnCompactNextClick"
                         IsEnabled="{x:Bind ViewModel.HasNextImageOrChapter, Mode=OneWay}" />
             </Grid>
         </Border>

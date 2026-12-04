@@ -43,8 +43,161 @@ public sealed class DataMaintenanceServiceTests
     [TestCleanup]
     public void Cleanup()
     {
-        _scheduler.Dispose(); _library.Dispose(); _client.Dispose();
+        _service.Dispose(); _scheduler.Dispose(); _library.Dispose(); _client.Dispose();
         if (Directory.Exists(_root)) Directory.Delete(_root, true);
+    }
+
+    [TestMethod]
+    public void Backup_RestoresFollowsAndAcceptsOlderArchivesWithoutThem()
+    {
+        var older = Path.Combine(_root, "before-follows.zip");
+        _service.ExportBackup(older);
+
+        var follows = new LibraryFollowService(_settingsDir);
+        var id = LibraryFollowService.GetMangaId("https://18comic.vip/album/00123")!;
+        Assert.AreEqual("123", id);
+        follows.SetFollowing(id, "关注样本", true);
+        follows.SetFollowing("123", "重复来源", true);
+        Assert.AreEqual("关注样本", follows.GetFollows().Single().Title);
+
+        _service.StageRestore(older);
+        StringAssert.Contains(DataMaintenanceService.ApplyPendingRestore(_settingsDir)!, "恢复完成");
+        Assert.IsTrue(new LibraryFollowService(_settingsDir).IsFollowing(id));
+        var backup = Path.Combine(_root, "with-follows.zip");
+        _service.ExportBackup(backup);
+
+        follows.SetFollowing(id, "关注样本", false);
+        Assert.AreEqual(0, new LibraryFollowService(_settingsDir).Count);
+        _service.StageRestore(backup);
+        StringAssert.Contains(DataMaintenanceService.ApplyPendingRestore(_settingsDir)!, "恢复完成");
+        Assert.IsTrue(new LibraryFollowService(_settingsDir).IsFollowing(id));
+    }
+
+    [TestMethod]
+    public void QuickSetup_InvalidTargetLeavesExistingChoicesIntact()
+    {
+        var target = Path.Combine(_root, "unusable-library");
+        Directory.CreateDirectory(target);
+        File.WriteAllText(Path.Combine(target, ".comic_state"), "blocks state directory");
+        var backend = new BackendClient(new JmComicService(_client), _scheduler, _library,
+            new CbzExportService(_library), new ReaderService(_library), _settings);
+
+        Assert.ThrowsExactly<IOException>(() => backend.ApplyQuickSetup(target, 5, true));
+        Assert.AreEqual(_libraryDir, _library.StorageRoot);
+        Assert.AreEqual(_libraryDir, _settings.StorageRoot);
+        Assert.AreEqual(2, _settings.MaxConcurrentDownloadTasks);
+        Assert.IsFalse(_settings.NotifyDownloadBatches);
+
+        File.Delete(Path.Combine(target, ".comic_state"));
+        _settings.UpdateDownloadPlan(2, 1024, true, TimeSpan.FromHours(3));
+        backend.ApplyQuickSetup(target, 5, true);
+        var reloaded = new ApplicationSettingsService(_settingsDir);
+        Assert.AreEqual(target, _library.StorageRoot);
+        Assert.AreEqual(target, reloaded.StorageRoot);
+        Assert.AreEqual(5, reloaded.MaxConcurrentDownloadTasks);
+        Assert.IsTrue(reloaded.NotifyDownloadBatches);
+        Assert.AreEqual(1024, reloaded.DownloadSpeedLimitKbps);
+        Assert.IsTrue(reloaded.DownloadScheduleEnabled);
+    }
+
+    [TestMethod]
+    public void AutomaticBackup_RetainsSevenDatesPerLibraryAndCanBeRestored()
+    {
+        var start = new DateOnly(2026, 1, 1);
+        Assert.IsFalse(_service.TryCreateAutomaticBackup(start));
+        _settings.UpdateAutomaticBackups(true);
+        Assert.IsTrue(new ApplicationSettingsService(_settingsDir).AutomaticBackupsEnabled);
+        Assert.IsTrue(_service.TryCreateAutomaticBackup(start));
+        var directory = _service.AutomaticBackupDirectory;
+        var manual = Path.Combine(directory, "manual-export.zip");
+        _service.ExportBackup(manual);
+        Assert.IsFalse(_service.TryCreateAutomaticBackup(start));
+
+        for (var i = 1; i <= DataMaintenanceService.AutomaticBackupRetention; i++)
+            Assert.IsTrue(_service.TryCreateAutomaticBackup(start.AddDays(i)));
+
+        Assert.AreEqual(8, Directory.GetFiles(directory, "*.zip").Length);
+        Assert.IsTrue(File.Exists(manual));
+        Assert.IsFalse(File.Exists(Path.Combine(directory, "2026-01-01.zip")));
+        var latest = Path.Combine(directory, "2026-01-08.zip");
+        Assert.AreEqual(1, _service.PreviewBackup(latest).MangaCount);
+        _service.StageRestore(latest);
+        Assert.IsTrue(_service.HasPendingRestore);
+        Assert.IsFalse(_service.TryCreateAutomaticBackup(start.AddDays(8)));
+        _service.CancelRestore();
+
+        var newRoot = Path.Combine(_root, "second-library");
+        _library.SwitchStorageRoot(newRoot);
+        _scheduler.ReloadHistoryForStorageChange();
+        Assert.IsTrue(_service.TryCreateAutomaticBackup(start));
+        Assert.AreNotEqual(directory, _service.AutomaticBackupDirectory);
+        Assert.AreEqual(1, Directory.GetFiles(_service.AutomaticBackupDirectory, "*.zip").Length);
+        Assert.AreEqual(8, Directory.GetFiles(directory, "*.zip").Length);
+    }
+
+    [TestMethod]
+    public void AutomaticBackup_SkipsBusyLibraryAndRetriesOnItsNextCheck()
+    {
+        var day = new DateOnly(2026, 1, 1);
+        _settings.UpdateAutomaticBackups(true);
+        _scheduler.RunWithIdleLibrary(() =>
+        {
+            Assert.IsFalse(_service.TryCreateAutomaticBackup(day));
+            Assert.IsFalse(Directory.Exists(_service.AutomaticBackupDirectory));
+            return true;
+        });
+        Assert.IsTrue(_service.TryCreateAutomaticBackup(day));
+    }
+
+    [TestMethod]
+    public void Diagnostics_ExportsOnlyAllowlistedStatesAndCounts()
+    {
+        const string sensitive = "private-sentinel";
+        var folder = Path.Combine(_root, "diagnostic-library");
+        var stateDirectory = Path.Combine(folder, ".comic_state");
+        Directory.CreateDirectory(stateDirectory);
+        var task = new DownloadTaskDto
+        {
+            Id = sensitive,
+            MangaTitle = sensitive,
+            Url = "https://example.test/" + sensitive,
+            Status = "failed",
+            StatusText = sensitive,
+            TaskError = new ApiError { Code = "download_failed", Message = sensitive },
+            Logs = [new DownloadLogEntry { Message = sensitive }],
+            Chapters = [new DownloadChapterProgressDto { Title = sensitive, DirectoryName = sensitive, Error = sensitive }],
+        };
+        File.WriteAllText(Path.Combine(stateDirectory, "task_queue.json"), JsonSerializer.Serialize(new[]
+        {
+            new DownloadSchedulerService.QueueItem
+            {
+                Request = new DownloadCreateRequest { Url = "https://18comic.vip/album/1234" },
+                Task = task,
+            },
+        }));
+        using var library = new LibraryStorageService(folder);
+        using var downloads = new DownloadSchedulerService(new JmComicService(_client), library, _settings);
+        var updater = new AppUpdateService(_client);
+        var path = Path.Combine(_root, "diagnostics.zip");
+        new DiagnosticArchiveService(updater, _settings, downloads).Export(path);
+
+        using (var zip = ZipFile.OpenRead(path))
+        {
+            Assert.AreEqual("diagnostics.json", zip.Entries.Single().FullName);
+            using var json = JsonDocument.Parse(zip.Entries.Single().Open());
+            Assert.IsFalse(json.RootElement.GetRawText().Contains(sensitive, StringComparison.Ordinal));
+            var queue = json.RootElement.GetProperty("queue");
+            Assert.AreEqual(1, queue.GetProperty("total").GetInt32());
+            Assert.AreEqual(1, queue.GetProperty("byStatus").GetProperty("failed").GetInt32());
+            Assert.AreEqual(1, queue.GetProperty("byErrorType").GetProperty("download_failed").GetInt32());
+        }
+
+        DiagnosticArchiveService.WriteArchive(path, "1.2.3", 2, false, false, false,
+            [(sensitive, sensitive)]);
+        using var unknownZip = ZipFile.OpenRead(path);
+        using var unknown = JsonDocument.Parse(unknownZip.Entries.Single().Open());
+        Assert.IsFalse(unknown.RootElement.GetRawText().Contains(sensitive, StringComparison.Ordinal));
+        Assert.AreEqual(1, unknown.RootElement.GetProperty("queue").GetProperty("byErrorType").GetProperty("other").GetInt32());
     }
 
     [TestMethod]

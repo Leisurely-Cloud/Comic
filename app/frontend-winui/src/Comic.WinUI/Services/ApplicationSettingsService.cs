@@ -28,26 +28,32 @@ public sealed class ApplicationSettingsService
     };
 
     private readonly string _filePath;
+    private readonly string? _defaultStorageRoot;
     private UserPreferences _preferences;
+    private readonly bool _wasAlreadyConfigured;
 
     public ApplicationSettingsService()
         : this(ResolveSettingsDirectory())
     {
     }
 
-    internal ApplicationSettingsService(string directory)
+    internal ApplicationSettingsService(string directory, string? defaultStorageRoot = null)
     {
         Directory.CreateDirectory(directory);
         _filePath = Path.Combine(directory, "app-settings.json");
+        _defaultStorageRoot = defaultStorageRoot;
         _preferences = Load();
+        _wasAlreadyConfigured = HasExistingAppData(directory);
     }
 
     public event EventHandler? ThemeChanged;
     public event EventHandler? DownloadPlanChanged;
+    public event EventHandler? DownloadNotificationChanged;
+    internal event EventHandler? AutomaticBackupChanged;
 
     public string StorageRoot =>
         string.IsNullOrWhiteSpace(_preferences.StorageRoot)
-            ? ResolveDefaultStorageRoot()
+            ? _defaultStorageRoot ?? ResolveDefaultStorageRoot()
             : Environment.ExpandEnvironmentVariables(_preferences.StorageRoot);
 
     public string Theme => NormalizeTheme(_preferences.Theme);
@@ -60,6 +66,8 @@ public sealed class ApplicationSettingsService
 
     public int DefaultStripZoomPercent => NormalizeStripZoom(_preferences.DefaultStripZoomPercent);
 
+    public bool LibraryCompactList => _preferences.LibraryCompactList;
+    internal IReadOnlyList<string> ExternalLibraryRoots => _preferences.ExternalLibraryRoots ?? [];
     public int LibraryPageSize => NormalizeLibraryPageSize(_preferences.LibraryPageSize);
 
     public int DownloadConcurrency => NormalizeConcurrency(_preferences.DownloadConcurrency);
@@ -72,6 +80,11 @@ public sealed class ApplicationSettingsService
     public int DownloadSpeedLimitKbps => Math.Clamp(_preferences.DownloadSpeedLimitKbps, 0, 102400);
     public bool DownloadScheduleEnabled => _preferences.DownloadScheduleEnabled;
     public bool ResumeDownloadsOnStartup => _preferences.ResumeDownloadsOnStartup;
+    public bool MinimizeToTray => _preferences.MinimizeToTray;
+    public bool NotifyDownloadBatches => _preferences.NotifyDownloadBatches;
+    internal bool ShouldShowQuickSetup => !_wasAlreadyConfigured && !_preferences.FirstRunSetupCompleted;
+    internal bool AutomaticBackupsEnabled => Volatile.Read(ref _preferences).AutomaticBackupsEnabled;
+    internal string BatchImportHotKey => _preferences.BatchImportHotKey ?? string.Empty;
     public TimeSpan DownloadScheduleTime => TimeSpan.TryParse(_preferences.DownloadScheduleTime, out var value) ? value : TimeSpan.Zero;
 
     public string SettingsDirectory => Path.GetDirectoryName(_filePath) ?? string.Empty;
@@ -173,6 +186,77 @@ public sealed class ApplicationSettingsService
         Save();
     }
 
+    public void UpdateMinimizeToTray(bool enabled)
+    {
+        var previous = _preferences.MinimizeToTray;
+        if (previous == enabled) return;
+        _preferences.MinimizeToTray = enabled;
+        try { Save(); }
+        catch { _preferences.MinimizeToTray = previous; throw; }
+    }
+
+    internal void UpdateBatchImportHotKey(string value)
+    {
+        var previous = _preferences.BatchImportHotKey;
+        if (previous == value) return;
+        _preferences.BatchImportHotKey = value;
+        try { Save(); }
+        catch { _preferences.BatchImportHotKey = previous; throw; }
+    }
+
+    public void UpdateNotifyDownloadBatches(bool enabled)
+    {
+        var previous = _preferences.NotifyDownloadBatches;
+        if (previous == enabled) return;
+        _preferences.NotifyDownloadBatches = enabled;
+        try { Save(); }
+        catch { _preferences.NotifyDownloadBatches = previous; throw; }
+        DownloadNotificationChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal void CompleteQuickSetup() =>
+        SavePreferences(_preferences with { FirstRunSetupCompleted = true });
+
+    internal void SaveQuickSetup(string storageRoot, int maxTasks, bool notifyDownloads) =>
+        SavePreferences(_preferences with
+        {
+            StorageRoot = Path.GetFullPath(storageRoot),
+            MaxConcurrentDownloadTasks = Math.Clamp(maxTasks, 1, 8),
+            NotifyDownloadBatches = notifyDownloads,
+            FirstRunSetupCompleted = true,
+        });
+
+    internal void NotifyQuickSetupChanges(int previousMaxTasks, bool previousNotification)
+    {
+        if (previousMaxTasks != MaxConcurrentDownloadTasks)
+            DownloadPlanChanged?.Invoke(this, EventArgs.Empty);
+        if (previousNotification != NotifyDownloadBatches)
+            DownloadNotificationChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal void UpdateAutomaticBackups(bool enabled)
+    {
+        if (AutomaticBackupsEnabled == enabled) return;
+        SavePreferences(_preferences with { AutomaticBackupsEnabled = enabled });
+        AutomaticBackupChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal void UpdateExternalLibraryRoots(string[] roots)
+    {
+        var previous = _preferences.ExternalLibraryRoots;
+        _preferences.ExternalLibraryRoots = roots;
+        try { Save(); }
+        catch { _preferences.ExternalLibraryRoots = previous; throw; }
+    }
+
+    public void UpdateLibraryCompactList(bool enabled)
+    {
+        var previous = _preferences.LibraryCompactList;
+        _preferences.LibraryCompactList = enabled;
+        try { Save(); }
+        catch { _preferences.LibraryCompactList = previous; throw; }
+    }
+
     public void UpdateResumeDownloadsOnStartup(bool enabled)
     {
         _preferences.ResumeDownloadsOnStartup = enabled;
@@ -197,6 +281,24 @@ public sealed class ApplicationSettingsService
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var downloads = Path.Combine(home, "Downloads");
         return Path.Combine(Directory.Exists(downloads) ? downloads : home, "ComicDownloads");
+    }
+
+    private bool HasExistingAppData(string directory)
+    {
+        string[] files = ["app-settings.json", "reading-progress.json", "reader-preferences.json",
+            "search-history.json", "library-organization.json", "reading-bookmarks.json", "recent-archives.json", "library-follows.json"];
+        foreach (var file in files)
+        {
+            var path = Path.Combine(directory, file);
+            if (File.Exists(path) || File.Exists(path + ".bak")) return true;
+        }
+        return Directory.Exists(Path.Combine(StorageRoot, ".comic_state"));
+    }
+
+    private void SavePreferences(UserPreferences preferences)
+    {
+        AtomicJsonFile.Write(_filePath, preferences, JsonOptions);
+        Volatile.Write(ref _preferences, preferences);
     }
 
     private UserPreferences Load()
@@ -236,7 +338,7 @@ public sealed class ApplicationSettingsService
         _ => ReaderPaged,
     };
 
-    private static int NormalizeStripZoom(int value) =>
+    internal static int NormalizeStripZoom(int value) =>
         Math.Clamp(value, StripZoomMinimum, StripZoomMaximum);
 
     private static int NormalizeLibraryPageSize(int value) => value switch
@@ -257,7 +359,7 @@ public sealed class ApplicationSettingsService
         _ => DirectoryLayoutOrganized,
     };
 
-    internal sealed class UserPreferences
+    internal sealed record UserPreferences
     {
         public string StorageRoot { get; set; } = string.Empty;
         public string Theme { get; set; } = SystemTheme;
@@ -265,6 +367,8 @@ public sealed class ApplicationSettingsService
         public bool ExpandNavigationPane { get; set; } = true;
         public string DefaultReaderMode { get; set; } = ReaderPaged;
         public int DefaultStripZoomPercent { get; set; } = DefaultStripZoom;
+        public bool LibraryCompactList { get; set; }
+        public string[]? ExternalLibraryRoots { get; set; }
         public int LibraryPageSize { get; set; } = 20;
         public int DownloadConcurrency { get; set; } = 3;
         public int ChapterRetryCount { get; set; } = 3;
@@ -274,6 +378,11 @@ public sealed class ApplicationSettingsService
         public int DownloadSpeedLimitKbps { get; set; }
         public bool DownloadScheduleEnabled { get; set; }
         public bool ResumeDownloadsOnStartup { get; set; }
+        public bool MinimizeToTray { get; set; }
+        public bool NotifyDownloadBatches { get; set; }
+        public bool FirstRunSetupCompleted { get; set; }
+        public bool AutomaticBackupsEnabled { get; set; }
+        public string? BatchImportHotKey { get; set; }
         public string DownloadScheduleTime { get; set; } = "02:00";
     }
 }

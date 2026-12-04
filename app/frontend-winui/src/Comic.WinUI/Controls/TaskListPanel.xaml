@@ -28,6 +28,7 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
@@ -65,8 +66,13 @@
                         </StackPanel>
                     </Border>
                     <TextBlock x:Name="TaskCountLabel"
-                               Text="{x:Bind ViewModel.TaskCountSummary, Mode=OneWay}"
+                               Text="{x:Bind ViewModel.VisibleTaskCountSummary, Mode=OneWay}"
                                Style="{StaticResource PageDescriptionTextBlockStyle}" />
+                    <StackPanel Orientation="Horizontal" Spacing="8"
+                                Visibility="{x:Bind ViewModel.IsShowingNotificationBatch, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <TextBlock Text="{x:Bind ViewModel.NotificationBatchSummary, Mode=OneWay}" VerticalAlignment="Center" />
+                        <Button Content="查看全部任务" Click="OnShowAllTasksClick" />
+                    </StackPanel>
                     <TextBlock x:Name="HistoryCountLabel"
                                Text="{x:Bind ViewModel.HistorySummary, Mode=OneWay}"
                                Style="{StaticResource PageDescriptionTextBlockStyle}"
@@ -74,7 +80,8 @@
                 </StackPanel>
                 <StackPanel x:Name="BatchToggleButtons" Grid.Column="1" Orientation="Horizontal" Spacing="4"
                             VerticalAlignment="Center">
-                    <Button Content="重试全部失败任务" Command="{x:Bind ViewModel.RetryAllFailedTasksCommand, Mode=OneWay}" />
+                    <Button Content="重试列表中的失败任务"
+                            Command="{x:Bind ViewModel.RetryVisibleFailedTasksCommand, Mode=OneWay}" />
                     <Button Content="批量操作" Click="OnToggleBatchModeClick"
                             Visibility="{x:Bind ViewModel.IsBatchMode, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}" />
                     <Button Content="退出批量" Click="OnToggleBatchModeClick"
@@ -82,20 +89,48 @@
                 </StackPanel>
             </Grid>
 
+            <Grid x:Name="TaskFiltersPanel" Grid.Row="1" ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox MinWidth="0" PlaceholderText="搜索书名或 JM 编号"
+                         AutomationProperties.Name="搜索下载任务"
+                         Text="{x:Bind ViewModel.TaskSearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <ComboBox Grid.Column="1" AutomationProperties.Name="任务状态筛选"
+                          SelectedIndex="{x:Bind ViewModel.TaskStatusFilterIndex, Mode=TwoWay}">
+                    <ComboBoxItem Content="全部状态" />
+                    <ComboBoxItem Content="下载与等待" />
+                    <ComboBoxItem Content="失败或部分完成" />
+                    <ComboBoxItem Content="暂停" />
+                    <ComboBoxItem Content="已完成" />
+                    <ComboBoxItem Content="停止" />
+                </ComboBox>
+                <Button Grid.Column="2" Content="清除筛选"
+                        Command="{x:Bind ViewModel.ClearTaskFiltersCommand, Mode=OneWay}"
+                        IsEnabled="{x:Bind ViewModel.HasTaskFilters, Mode=OneWay}" />
+                <Button Grid.Column="3" Content="刷新"
+                        ToolTipService.ToolTip="刷新任务状态"
+                        Command="{x:Bind ViewModel.RefreshTasksCommand, Mode=OneWay}"
+                        IsEnabled="{x:Bind ViewModel.IsBusy, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}" />
+            </Grid>
+
             <!-- Batch action bar -->
-            <StackPanel x:Name="BatchActionBar" Grid.Row="1" Orientation="Horizontal" Spacing="8"
+            <StackPanel x:Name="BatchActionBar" Grid.Row="2" Orientation="Horizontal" Spacing="8"
                         Visibility="{x:Bind ViewModel.IsBatchMode, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
-                <Button Content="全选任务" Click="OnSelectAllClick" />
+                <Button Content="全选可见任务" Click="OnSelectAllClick" />
                 <Button Content="取消全部" Click="OnDeselectAllClick" />
                 <Button Content="停止所选" Click="OnBatchStopClick"
-                        IsEnabled="{x:Bind ViewModel.HasSelectedTasks, Mode=OneWay}" />
+                        IsEnabled="{x:Bind ViewModel.CanModifySelectedTasks, Mode=OneWay}" />
                 <Button Content="删除所选" Click="OnBatchDeleteClick"
-                        IsEnabled="{x:Bind ViewModel.HasSelectedTasks, Mode=OneWay}" />
+                        IsEnabled="{x:Bind ViewModel.CanModifySelectedTasks, Mode=OneWay}" />
                 <TextBlock VerticalAlignment="Center" Opacity="0.7"
                            Text="{x:Bind ViewModel.SelectedBatchSummary, Mode=OneWay}" />
             </StackPanel>
 
-            <Grid x:Name="HistoryActionBar" Grid.Row="1" Visibility="Collapsed">
+            <Grid x:Name="HistoryActionBar" Grid.Row="2" Visibility="Collapsed">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
@@ -128,7 +163,7 @@
             </Grid>
 
             <!-- Current Task Progress -->
-            <Border x:Name="ProgressSection" Grid.Row="2" Margin="0,4,0,0"
+            <Border x:Name="ProgressSection" Grid.Row="3" Margin="0,4,0,0"
                     Style="{StaticResource CompactCardBorderStyle}">
                 <Grid>
                 <StackPanel Spacing="8"
@@ -160,6 +195,10 @@
                             <Button Content="重试失败章节" Padding="10,4"
                                     Command="{x:Bind ViewModel.RetryCurrentTaskCommand, Mode=OneWay}"
                                     Visibility="{x:Bind ViewModel.CurrentTask.CanRetryFailures, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                            <Button Content="{x:Bind ViewModel.CurrentTask.QueuePriorityActionText, Mode=OneWay}" Padding="10,4"
+                                    Command="{x:Bind ViewModel.ToggleQueuePriorityCommand, Mode=OneWay}"
+                                    ToolTipService.ToolTip="调整等待任务的下载顺序"
+                                    Visibility="{x:Bind ViewModel.CurrentTask.CanChangeQueuePriority, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
                             <Button Content="停止" Padding="10,4"
                                     Command="{x:Bind ViewModel.StopCommand, Mode=OneWay}" />
                         </StackPanel>
@@ -277,15 +316,15 @@
                             Visibility="{x:Bind ViewModel.HasCurrentTask, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                     <FontIcon Glyph="&#xE896;" FontSize="14" Opacity="0.5"
                               VerticalAlignment="Center" />
-                    <TextBlock Text="暂无下载任务，请先到“搜索与选章”创建任务。"
+                    <TextBlock Text="{x:Bind ViewModel.NoVisibleTasksText, Mode=OneWay}"
                                FontSize="12" Opacity="0.65" VerticalAlignment="Center" />
                 </StackPanel>
                 </Grid>
             </Border>
 
             <!-- Main Content: Task list -->
-            <ListView x:Name="TaskListView" Grid.Row="3" Margin="0,4,0,0"
-                      ItemsSource="{x:Bind ViewModel.Tasks, Mode=OneWay}"
+            <ListView x:Name="TaskListView" Grid.Row="4" Margin="0,4,0,0"
+                      ItemsSource="{x:Bind ViewModel.VisibleTasks, Mode=OneWay}"
                       SelectedItem="{x:Bind ViewModel.CurrentTask, Mode=TwoWay}"
                       SelectionMode="Single">
                 <ListView.ItemTemplate>
@@ -320,7 +359,7 @@
             </ListView>
 
             <!-- History list -->
-            <Grid x:Name="HistoryView" Grid.Row="3" Margin="0,4,0,0" Visibility="Collapsed">
+            <Grid x:Name="HistoryView" Grid.Row="4" Margin="0,4,0,0" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />

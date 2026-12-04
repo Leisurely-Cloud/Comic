@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 
 namespace Comic.WinUI.Models;
 
-public sealed class LibraryItemDto
+public sealed record LibraryItemDto
 {
     [JsonPropertyName("manga_title")]
     public string Title { get; set; } = string.Empty;
@@ -19,11 +19,15 @@ public sealed class LibraryItemDto
     [JsonPropertyName("root_dir")]
     public string RootDir { get; set; } = string.Empty;
 
+    public string ExternalRoot { get; set; } = string.Empty;
+
     [JsonPropertyName("manga_url")]
     public string MangaUrl { get; set; } = string.Empty;
 
     [JsonPropertyName("cover_url")]
     public string CoverUrl { get; set; } = string.Empty;
+    public string LocalCoverPath { get; set; } = string.Empty;
+    public long CoverRevision { get; set; }
 
     [JsonPropertyName("downloaded_chapter_count")]
     public int DownloadedChapterCount { get; set; }
@@ -76,9 +80,12 @@ public sealed class LibraryListResponse
     public LibraryItemDto? LatestReadingItem { get; set; }
 }
 
+internal sealed record ExternalLibraryFolder(string Path, bool IsAvailable);
+
 public enum ReadingStatus { ToRead, Reading, Read }
 public enum LibraryCompletionFilter { All, Completed, Incomplete }
 public enum LibrarySort { RecentRead, DownloadedAt, ChapterCount }
+public enum LibrarySmartShelf { All, DownloadedToRead, AddedThisWeek, ReadingIncomplete }
 
 public sealed class DuplicateCleanupPreview
 {
@@ -95,6 +102,8 @@ public sealed class DuplicateCleanupItem
     public bool CanCleanup { get; init; }
     public string Reason { get; init; } = string.Empty;
 }
+
+internal readonly record struct LibraryUpdateCheckProgress(int Checked, int Total);
 
 public sealed class LibraryCheckUpdatesResponse
 {
@@ -213,9 +222,29 @@ public sealed class ExportCbzProgress
     [JsonPropertyName("export_dir")]
     public string ExportDir { get; set; } = string.Empty;
 
+    [JsonPropertyName("total_books")]
+    public int TotalBooks { get; set; }
+
+    [JsonPropertyName("processed_books")]
+    public int ProcessedBooks { get; set; }
+
+    [JsonPropertyName("current_page")]
+    public int CurrentPage { get; set; }
+
+    [JsonPropertyName("total_pages")]
+    public int TotalPages { get; set; }
+
+    [JsonPropertyName("skipped_existing_count")]
+    public int SkippedExistingCount { get; set; }
+
+    [JsonPropertyName("failed_books")]
+    public List<CbzBookFailure> FailedBooks { get; set; } = [];
+
     [JsonPropertyName("skipped_chapters")]
     public List<string> SkippedChapters { get; set; } = [];
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }
 }
+
+public sealed record CbzBookFailure(string Title, string Message);

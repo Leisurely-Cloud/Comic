@@ -4,14 +4,14 @@
 #define MyAppName "Comic Downloader"
 #define MyAppNameCN "漫画下载器"
 #ifndef MyAppVersion
-#define MyAppVersion "2.9.2"
+#define MyAppVersion "2.10.0"
 #endif
 #define MyAppPublisher "Leisurely Cloud"
 #define MyAppURL "https://github.com/Leisurely-Cloud/Comic"
 #define MyAppExeName "Comic.WinUI.exe"
-#define DotNetRuntimeMajor "9"
-#define WindowsAppRuntimeName "Microsoft.WindowsAppRuntime.1.8"
-#define WindowsAppRuntimeMinVersion "8000.616.304.0"
+#define DotNetRuntimeMajor "10"
+#define WindowsAppRuntimeName "Microsoft.WindowsAppRuntime.2"
+#define WindowsAppRuntimeMinVersion "2.7.0.0"
 
 [Setup]
 AppId={{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}
@@ -25,6 +25,7 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
+ChangesAssociations=yes
 LicenseFile=LICENSE
 OutputDir=installer-output
 OutputBaseFilename=ComicDownloader-{#MyAppVersion}-Setup
@@ -61,14 +62,16 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 [Registry]
 ; 文件关联（可选）
 Root: HKA; Subkey: "Software\Classes\.cbz\OpenWithProgids"; ValueType: string; ValueName: "ComicDownloader.cbz"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\ComicDownloader.cbz"; ValueType: string; ValueName: ""; ValueData: "CBZ 漫画文件"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\.zip\OpenWithProgids"; ValueType: string; ValueName: "ComicDownloader.cbz"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\ComicDownloader.cbz"; ValueType: string; ValueName: ""; ValueData: "CBZ / ZIP 漫画文件"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\ComicDownloader.cbz\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppNameCN}"
 Root: HKA; Subkey: "Software\Classes\ComicDownloader.cbz\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKA; Subkey: "Software\Classes\ComicDownloader.cbz\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 [Code]
 const
-  DotNetRuntimeDownloadUrl = 'https://dotnet.microsoft.com/download/dotnet/9.0/runtime';
-  WindowsAppRuntimeDownloadUrl = 'https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads-archive#windows-app-sdk-18';
+  DotNetRuntimeDownloadUrl = 'https://dotnet.microsoft.com/download/dotnet/10.0/runtime';
+  WindowsAppRuntimeDownloadUrl = 'https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads';
 
 function HasDotNetRuntime(): Boolean;
 var
@@ -132,7 +135,7 @@ begin
   if MissingDotNet then
     MessageText := MessageText + '- .NET {#DotNetRuntimeMajor} x64 Runtime' + #13#10;
   if MissingWindowsAppRuntime then
-    MessageText := MessageText + '- Windows App Runtime 1.8 x64（至少 {#WindowsAppRuntimeMinVersion}）' + #13#10;
+    MessageText := MessageText + '- Windows App Runtime 2.7.0 x64（至少 {#WindowsAppRuntimeMinVersion}）' + #13#10;
   MessageText := MessageText + #13#10 + '这些运行时不会包含在本安装包中。是否打开微软官方下载页面？';
 
   if SuppressibleMsgBox(MessageText, mbCriticalError, MB_YESNO, IDNO) = IDYES then

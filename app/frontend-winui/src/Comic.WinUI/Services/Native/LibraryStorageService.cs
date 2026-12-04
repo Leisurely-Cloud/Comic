@@ -13,7 +13,7 @@ namespace Comic.WinUI.Services.Native;
 /// 书库存储服务:管理存储根目录、漫画元数据读写,以及章节目录的枚举与路径校验。
 /// 下载调度、CBZ 导出与阅读器都依赖本服务提供的统一目录约定。
 /// </summary>
-public sealed class LibraryStorageService : IDisposable
+public sealed partial class LibraryStorageService : IDisposable
 {
     private static readonly string[] ImageExtensions = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"];
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -33,6 +33,8 @@ public sealed class LibraryStorageService : IDisposable
     public LibraryStorageService(ApplicationSettingsService applicationSettings, ILogger<LibraryStorageService>? logger = null)
         : this(applicationSettings.StorageRoot, logger)
     {
+        _storagePreferences = applicationSettings;
+        _externalRoots = ReadExternalRoots(applicationSettings.ExternalLibraryRoots);
     }
 
     internal LibraryStorageService(
@@ -51,6 +53,7 @@ public sealed class LibraryStorageService : IDisposable
     }
 
     public string StorageRoot { get; private set; }
+    internal event EventHandler? DownloadLibraryChanged;
 
     public Task<SettingsResponse> GetSettingsAsync(CancellationToken cancellationToken = default)
     {
@@ -68,12 +71,17 @@ public sealed class LibraryStorageService : IDisposable
     public string SwitchStorageRoot(string requestedRoot)
     {
         var requested = Path.GetFullPath(Environment.ExpandEnvironmentVariables(requestedRoot.Trim()));
-        Directory.CreateDirectory(requested);
         lock (_libraryCacheLock)
         {
+            var resolved = Directory.Exists(requested) ? ResolveExistingDirectoryPath(requested) : requested;
+            if (_externalRoots.Any(root => PathsOverlap(resolved, root)))
+                throw new InvalidOperationException("下载目录与外部书库重叠。请先解除对应挂载。");
+            if (SamePath(resolved, StorageRoot)) return StorageRoot;
+            Directory.CreateDirectory(resolved);
+            var index = new LibraryDirectoryIndex(resolved);
             _index.Dispose();
-            StorageRoot = ResolveExistingDirectoryPath(requested);
-            _index = new LibraryDirectoryIndex(StorageRoot);
+            StorageRoot = resolved;
+            _index = index;
         }
         return StorageRoot;
     }
@@ -83,10 +91,19 @@ public sealed class LibraryStorageService : IDisposable
         lock (_libraryCacheLock)
         {
             _index.Invalidate(rootDirectory);
+            foreach (var index in _externalIndexes.Values) index.Invalidate(rootDirectory);
         }
     }
 
-    public void Dispose() => _index.Dispose();
+    public void Dispose()
+    {
+        lock (_libraryCacheLock)
+        {
+            _index.Dispose();
+            foreach (var index in _externalIndexes.Values) index.Dispose();
+            _externalIndexes.Clear();
+        }
+    }
 
     // ---- 元数据 ----
 
@@ -169,6 +186,7 @@ public sealed class LibraryStorageService : IDisposable
         };
         WriteJsonAtomically(Path.Combine(rootDirectory, "元数据.json"), metadata);
         InvalidateLibraryCache(rootDirectory);
+        DownloadLibraryChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public IReadOnlyList<LibraryEntry> EnumerateLibraryEntries(CancellationToken cancellationToken = default)
@@ -176,20 +194,22 @@ public sealed class LibraryStorageService : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         lock (_libraryCacheLock)
         {
-            return MergeEntries(_index.GetEntries(BuildLibraryEntry, cancellationToken));
+            var managed = MergeEntries(_index.GetEntries((directory, size) => BuildLibraryEntry(directory, size), cancellationToken));
+            return managed.Concat(EnumerateExternalEntries(cancellationToken)).ToList().AsReadOnly();
         }
     }
 
-    private LibraryEntry? BuildLibraryEntry(DirectoryInfo directory, long diskUsageBytes)
+    private LibraryEntry? BuildLibraryEntry(DirectoryInfo directory, long diskUsageBytes, string externalRoot = "")
     {
-        var chapters = EnumerateChapterDirectories(directory.FullName);
+        var mounted = externalRoot.Length > 0;
+        var chapters = EnumerateChapterDirectories(directory.FullName, skipLinks: mounted);
         if (chapters.Count == 0) return null;
-        var metadata = LoadLibraryMetadata(directory.FullName);
+        var metadata = LoadReadableLibraryMetadata(directory.FullName, skipLinks: mounted);
         var directoryMangaId = JmComicService.ParseMangaId(directory.Name).MangaId;
         var inferredMangaId = ResolveMangaId(metadata, directory.Name);
         var ordered = OrderChapterDirectories(chapters).ToList();
-        var fallbackCover = EnumerateImages(directory.FullName).FirstOrDefault()
-            ?? EnumerateImages(ordered[0].FullName).FirstOrDefault()
+        var fallbackCover = EnumerateImages(directory.FullName, skipLinks: mounted).FirstOrDefault()
+            ?? EnumerateImages(ordered[0].FullName, skipLinks: mounted).FirstOrDefault()
             ?? string.Empty;
         return new LibraryEntry(
             metadata?.MangaTitle is { Length: > 0 } metadataTitle &&
@@ -203,10 +223,10 @@ public sealed class LibraryStorageService : IDisposable
                 ? siteName
                 : inferredMangaId is null ? "本地漫画" : SiteCatalog.DisplayName,
             directory.FullName,
-            metadata?.MangaUrl is { Length: > 0 } mangaUrl
+            !mounted && metadata?.MangaUrl is { Length: > 0 } mangaUrl
                 ? mangaUrl
                 : inferredMangaId is { Length: > 0 } id ? $"https://18comic.vip/album/{id}" : string.Empty,
-            metadata?.CoverUrl is { Length: > 0 } coverUrl ? coverUrl : fallbackCover,
+            !mounted && metadata?.CoverUrl is { Length: > 0 } coverUrl ? coverUrl : fallbackCover,
             ordered.Count,
             metadata?.LastDownloadedChapterTitle is { Length: > 0 } lastTitle ? lastTitle : ChapterTitle(ordered[^1].Name),
             ParseDate(metadata?.SavedAt) ?? directory.LastWriteTime,
@@ -216,6 +236,10 @@ public sealed class LibraryStorageService : IDisposable
         {
             MangaId = inferredMangaId ?? string.Empty,
             DiskUsageBytes = diskUsageBytes,
+            AddedAt = directory.CreationTime,
+            ExternalRoot = externalRoot,
+            LocalCoverPath = fallbackCover,
+            CoverRevision = fallbackCover.Length > 0 ? File.GetLastWriteTimeUtc(fallbackCover).Ticks : 0,
         };
     }
 
@@ -845,7 +869,7 @@ public sealed class LibraryStorageService : IDisposable
     private static bool IsDirectoryInside(string candidate, string parent)
     {
         var relative = Path.GetRelativePath(Path.GetFullPath(parent), Path.GetFullPath(candidate));
-        return relative != "." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
+        return relative is not ("." or "..") && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
             !Path.IsPathRooted(relative);
     }
 
@@ -863,12 +887,14 @@ public sealed class LibraryStorageService : IDisposable
 
     // ---- 目录与文件工具 ----
 
-    public List<DirectoryInfo> EnumerateChapterDirectories(string rootDirectory)
+    public List<DirectoryInfo> EnumerateChapterDirectories(string rootDirectory, bool skipLinks = false)
     {
         try
         {
             return new DirectoryInfo(rootDirectory).EnumerateDirectories()
-                .Where(directory => IsPotentialChapterDirectoryName(directory.Name) && ContainsImageFile(directory.FullName))
+                .Where(directory => IsPotentialChapterDirectoryName(directory.Name) &&
+                    (!skipLinks || !directory.Attributes.HasFlag(FileAttributes.ReparsePoint)) &&
+                    ContainsImageFile(directory.FullName, skipLinks))
                 .ToList();
         }
         catch (Exception ex)
@@ -878,15 +904,16 @@ public sealed class LibraryStorageService : IDisposable
         }
     }
 
-    internal List<ChapterContent> EnumerateChapterContents(string rootDirectory)
+    internal List<ChapterContent> EnumerateChapterContents(string rootDirectory, bool skipLinks = false)
     {
         try
         {
             var chapters = new List<ChapterContent>();
             foreach (var directory in new DirectoryInfo(rootDirectory).EnumerateDirectories())
             {
-                if (!IsPotentialChapterDirectoryName(directory.Name)) continue;
-                var images = EnumerateImages(directory.FullName);
+                if (!IsPotentialChapterDirectoryName(directory.Name) ||
+                    (skipLinks && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))) continue;
+                var images = EnumerateImages(directory.FullName, skipLinks);
                 if (images.Count > 0) chapters.Add(new ChapterContent(directory, images));
             }
             return chapters;
@@ -898,12 +925,13 @@ public sealed class LibraryStorageService : IDisposable
         }
     }
 
-    public List<string> EnumerateImages(string chapterDirectory)
+    public List<string> EnumerateImages(string chapterDirectory, bool skipLinks = false)
     {
         try
         {
             return Directory.EnumerateFiles(chapterDirectory)
-                .Where(file => ImageExtensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase))
+                .Where(file => ImageExtensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase) &&
+                    (!skipLinks || !IsLink(file)))
                 .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
@@ -914,12 +942,13 @@ public sealed class LibraryStorageService : IDisposable
         }
     }
 
-    public bool ContainsImageFile(string directory)
+    public bool ContainsImageFile(string directory, bool skipLinks = false)
     {
         try
         {
             return Directory.EnumerateFiles(directory)
-                .Any(file => ImageExtensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase));
+                .Any(file => ImageExtensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase) &&
+                    (!skipLinks || !IsLink(file)));
         }
         catch
         {
@@ -969,6 +998,8 @@ public sealed class LibraryStorageService : IDisposable
     public string ResolveLibraryRoot(string rootDirectory)
     {
         if (string.IsNullOrWhiteSpace(rootDirectory)) throw new ArgumentException("漫画目录不存在");
+        if (FindExternalRoot(Path.GetFullPath(rootDirectory)) is not null)
+            throw new UnauthorizedAccessException("外部书库以只读方式挂载。");
         if (!Directory.Exists(rootDirectory)) throw new DirectoryNotFoundException("漫画目录不存在");
         var candidate = ResolveExistingDirectoryPath(rootDirectory);
         if (!SamePath(Directory.GetParent(candidate)?.FullName, StorageRoot) || EnumerateChapterDirectories(candidate).Count == 0)
@@ -978,7 +1009,8 @@ public sealed class LibraryStorageService : IDisposable
 
     public string ResolveChapterDirectory(string rootDirectory, string chapterDirectoryName)
     {
-        var root = ResolveLibraryRoot(rootDirectory);
+        var root = ResolveReadableLibraryRoot(rootDirectory);
+        var mounted = FindExternalRoot(root) is not null;
         if (string.IsNullOrWhiteSpace(chapterDirectoryName) ||
             Path.GetFileName(chapterDirectoryName) != chapterDirectoryName ||
             !IsPotentialChapterDirectoryName(chapterDirectoryName))
@@ -986,8 +1018,10 @@ public sealed class LibraryStorageService : IDisposable
         var chapterPath = Path.GetFullPath(Path.Combine(root, chapterDirectoryName));
         if (!Directory.Exists(chapterPath))
             throw new DirectoryNotFoundException("章节目录不存在");
+        if (mounted && !IsWithoutReparsePoints(chapterPath))
+            throw new UnauthorizedAccessException("外部书库中的链接章节不可读取。");
         var chapter = ResolveExistingDirectoryPath(chapterPath);
-        if (!SamePath(Directory.GetParent(chapter)?.FullName, root) || !ContainsImageFile(chapter))
+        if (!SamePath(Directory.GetParent(chapter)?.FullName, root) || !ContainsImageFile(chapter, mounted))
             throw new UnauthorizedAccessException("章节目录不在当前漫画目录中");
         return chapter;
     }
@@ -997,7 +1031,10 @@ public sealed class LibraryStorageService : IDisposable
         if (string.IsNullOrWhiteSpace(imagePath)) throw new ArgumentException("图片路径无效");
         if (!File.Exists(imagePath) || !ImageExtensions.Contains(Path.GetExtension(imagePath), StringComparer.OrdinalIgnoreCase))
             throw new ArgumentException("图片路径无效");
-        var candidate = ResolveExistingFilePath(imagePath);
+        var fullPath = Path.GetFullPath(imagePath);
+        if (FindExternalRoot(fullPath) is { } externalRoot)
+            return ResolveExternalReaderImage(fullPath, externalRoot);
+        var candidate = ResolveExistingFilePath(fullPath);
         var imageDirectory = Directory.GetParent(candidate)?.FullName;
         if (imageDirectory is null)
             throw new UnauthorizedAccessException("图片不在受管理的书库中");
@@ -1122,6 +1159,10 @@ public sealed record LibraryEntry(
 {
     public string MangaId { get; init; } = string.Empty;
     public long DiskUsageBytes { get; init; }
+    public DateTime AddedAt { get; init; }
+    public string ExternalRoot { get; init; } = string.Empty;
+    public string LocalCoverPath { get; init; } = string.Empty;
+    public long CoverRevision { get; init; }
 }
 
 internal sealed record ChapterContent(DirectoryInfo Directory, IReadOnlyList<string> Images);

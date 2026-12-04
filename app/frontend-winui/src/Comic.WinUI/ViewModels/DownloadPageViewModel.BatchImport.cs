@@ -28,8 +28,7 @@ public partial class DownloadPageViewModel
         if (_downloadPageDisposed) return;
         UpsertTask(task);
         ApplyDownloadNotice(task);
-        CurrentTask = Tasks.FirstOrDefault(item => item.Id == task.Id) ?? SelectPreferredTask();
-        CurrentTaskId = task.Id;
+        CurrentTask = VisibleTasks.FirstOrDefault(item => item.Id == task.Id) ?? SelectPreferredTask();
         OnPropertyChanged(nameof(TaskCountSummary));
         StartTaskSubscription(task.Id);
     }

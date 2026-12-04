@@ -35,7 +35,9 @@ public sealed partial class DownloadSchedulerService : IDisposable
     private readonly object _historyLock = new();
     private readonly List<DownloadHistoryItem> _history;
     private string _historyFile;
-    private readonly DynamicDownloadTaskGate _taskGate = new();
+    private readonly DownloadBatchTracker _batch = new(TimeProvider.System);
+    private readonly DynamicDownloadTaskGate _taskGate;
+    private long _queuePrioritySequence;
     private readonly DownloadScheduleWaiter _scheduleWaiter = new();
     private readonly DownloadBandwidthLimiter _bandwidthLimiter = new();
 
@@ -49,11 +51,13 @@ public sealed partial class DownloadSchedulerService : IDisposable
         _library = library;
         _applicationSettings = applicationSettings;
         _logger = logger ?? NullLogger<DownloadSchedulerService>.Instance;
+        _taskGate = new(() => _applicationSettings?.MaxConcurrentDownloadTasks ?? 2);
         _historyFile = Path.Combine(StateDirectory, "task_history.json");
         _history = LoadHistory();
         if (_applicationSettings is not null)
         {
             _applicationSettings.DownloadPlanChanged += OnDownloadPlanChanged;
+            _applicationSettings.DownloadNotificationChanged += OnDownloadNotificationChanged;
             OnDownloadPlanChanged(this, EventArgs.Empty);
         }
         RestoreQueue();
@@ -66,12 +70,67 @@ public sealed partial class DownloadSchedulerService : IDisposable
         _taskGate.NotifyLimitChanged();
     }
 
+    private void OnDownloadNotificationChanged(object? sender, EventArgs args) => _batch.ClearFinished();
+
     private string StateDirectory => Path.Combine(_library.StorageRoot, ".comic_state");
+
     private string HistoryFile => _historyFile;
+
+    internal void PrepareStorageStateDirectory() => Directory.CreateDirectory(StateDirectory);
 
     public static bool IsTerminal(string status) => status is "completed" or "failed" or "partial" or "stopped";
 
     public bool HasActiveTasks() => _downloads.Values.Any(state => !IsTerminal(CloneTask(state).Status));
+
+    internal DownloadBatchResult? TakeReadyDownloadBatch() => _batch.TakeReady();
+
+    internal TrayDownloadStatus GetTrayDownloadStatus()
+    {
+        var running = 0;
+        var waiting = 0;
+        var needsAttention = 0;
+        foreach (var state in _downloads.Values)
+        {
+            lock (state.Gate)
+            {
+                switch (state.Dto.Status)
+                {
+                    case "running":
+                    case "pausing":
+                    case "stopping":
+                        running++;
+                        break;
+                    case "pending":
+                    case "scheduled":
+                    case "paused":
+                        waiting++;
+                        break;
+                    case "failed":
+                    case "partial":
+                        needsAttention++;
+                        break;
+                }
+            }
+        }
+        return new(running, waiting, needsAttention);
+    }
+
+    private void StartDownloadWorker(NativeDownloadTask state)
+    {
+        var id = state.Dto.Id;
+        _batch.Start(id);
+        // Register immediately when there is no scheduled delay, preserving the caller's queue order.
+        var slot = WaitForDownloadSlotAsync(state, state.StopSource.Token);
+        state.Worker = Task.Run(async () =>
+        {
+            try { await ProcessDownloadAsync(state, slot); }
+            finally
+            {
+                lock (state.Gate) _batch.Finish(id, state.Dto.Status);
+            }
+        }, CancellationToken.None);
+    }
+
 
     /// <summary>判断指定本地漫画是否仍有未结束任务，兼顾重复目录与尚未解析出目录的任务。</summary>
     public bool HasActiveTaskForManga(string rootDirectory)
@@ -114,7 +173,7 @@ public sealed partial class DownloadSchedulerService : IDisposable
         {
             SaveQueue();
             SaveHistory();
-            Directory.CreateDirectory(StateDirectory);
+            PrepareStorageStateDirectory();
             lock (_historyLock)
             {
                 // 保存时仍绑定旧书库，加载前才切换路径，避免覆盖目标书库已有历史。
@@ -125,6 +184,7 @@ public sealed partial class DownloadSchedulerService : IDisposable
             foreach (var state in _downloads.Values) state.Dispose();
             _downloads.Clear();
             _creationOrder.Clear();
+            _batch.Reset();
             _queueFile = Path.Combine(StateDirectory, "task_queue.json");
             RestoreQueue();
         }
@@ -145,15 +205,46 @@ public sealed partial class DownloadSchedulerService : IDisposable
 
     internal T RunWithIdleLibrary<T>(Func<T> action)
     {
-        lock (_createLock)
-        {
-            EnsureNoLibraryMaintenance();
-            if (_downloads.Values.Any(state => state.Worker?.IsCompleted == false))
-                throw new InvalidOperationException("请先停止正在执行或等待的下载任务，再备份或恢复数据。");
-            _libraryMaintenance = true;
-        }
+        TryEnterIdleLibrary(skipIfBusy: false);
         try { return action(); }
         finally { lock (_createLock) _libraryMaintenance = false; }
+    }
+
+    internal bool TryRunWithIdleLibrary(Action action)
+    {
+        if (!TryEnterIdleLibrary(skipIfBusy: true)) return false;
+        try { action(); return true; }
+        finally { lock (_createLock) _libraryMaintenance = false; }
+    }
+
+    private bool TryEnterIdleLibrary(bool skipIfBusy)
+    {
+        lock (_createLock)
+        {
+            if (_shuttingDown || _libraryMaintenance)
+            {
+                if (skipIfBusy) return false;
+                EnsureNoLibraryMaintenance();
+                throw new InvalidOperationException("下载服务正在关闭。");
+            }
+            if (_downloads.Values.Any(state => state.Worker?.IsCompleted == false))
+            {
+                if (skipIfBusy) return false;
+                throw new InvalidOperationException("请先停止正在执行或等待的下载任务，再备份或恢复数据。");
+            }
+            _libraryMaintenance = true;
+            return true;
+        }
+    }
+
+    internal IEnumerable<(string Status, string? ErrorCode)> ReadDiagnosticTaskStates()
+    {
+        foreach (var task in _downloads.Values)
+        {
+            (string, string?) snapshot;
+            lock (task.Gate) snapshot = (task.Dto.Status, task.Dto.TaskError?.Code);
+            yield return snapshot;
+        }
     }
 
     private void EnsureNoLibraryMaintenance()
@@ -172,7 +263,10 @@ public sealed partial class DownloadSchedulerService : IDisposable
             _queueTimer?.Dispose();
         }
         if (_applicationSettings is not null)
+        {
             _applicationSettings.DownloadPlanChanged -= OnDownloadPlanChanged;
+            _applicationSettings.DownloadNotificationChanged -= OnDownloadNotificationChanged;
+        }
         // 必须先取消、等 worker 退出,再释放 CTS。直接 Dispose 会在仍在运行的 worker 底下
         // 释放它正在使用的 token,后台线程随即抛 ObjectDisposedException,并留下 .part 残件。
         // 这里用完成回调而不是阻塞等待:Dispose 由窗口关闭触发,不能卡住 UI 线程。
@@ -229,7 +323,7 @@ public sealed partial class DownloadSchedulerService : IDisposable
             _downloads[id] = state;
             _creationOrder[id] = Interlocked.Increment(ref _creationSequence);
             SaveQueue();
-            state.Worker = Task.Run(() => ProcessDownloadAsync(state), CancellationToken.None);
+            StartDownloadWorker(state);
             return Task.FromResult(CloneTask(state));
         }
     }
@@ -263,6 +357,23 @@ public sealed partial class DownloadSchedulerService : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (!_downloads.TryGetValue(taskId, out var state)) throw new KeyNotFoundException("任务不存在");
         return Task.FromResult(CloneTask(state));
+    }
+
+    internal Task<DownloadActionResponse> SetDownloadPriorityAsync(string taskId, bool prioritized,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var state = RequireTask(taskId);
+        lock (state.Gate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var priority = prioritized ? Interlocked.Increment(ref _queuePrioritySequence) : 0;
+            if (state.Dto.Status != "pending" || !_taskGate.TrySetPriority(taskId, priority))
+                throw new InvalidOperationException("任务已离开等待队列，无法调整优先顺序。");
+            state.Dto.QueuePriority = priority;
+        }
+        SaveQueue();
+        return Task.FromResult(new DownloadActionResponse { Status = CloneTask(state).Status });
     }
 
     public Task<DownloadActionResponse> PauseDownloadAsync(string taskId, CancellationToken cancellationToken = default)
@@ -324,7 +435,7 @@ public sealed partial class DownloadSchedulerService : IDisposable
                         state.Dto.TaskError = null;
                         ResetDownloadSpeedLocked(state);
                         RemoveHistoryRecord(state.Dto.Id);
-                        state.Worker = Task.Run(() => ProcessDownloadAsync(state), CancellationToken.None);
+                        StartDownloadWorker(state);
                         restarted = true;
                     }
                 }
@@ -352,9 +463,13 @@ public sealed partial class DownloadSchedulerService : IDisposable
             await completedWorker.WaitAsync(cancellationToken);
         }
 
+        var restarted = false;
         lock (_createLock)
             lock (state.Gate)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_downloads.TryGetValue(taskId, out var current) || !ReferenceEquals(current, state))
+                    throw new KeyNotFoundException("任务不存在。");
                 if (state.Dto.Status is "failed" or "partial")
                 {
                     EnsureNoLibraryMaintenance();
@@ -367,12 +482,13 @@ public sealed partial class DownloadSchedulerService : IDisposable
                     ResetDownloadSpeedLocked(state);
                     RemoveHistoryRecord(state.Dto.Id);
                     AppendLog(state, "info", "手动重试失败章节");
-                    state.Worker = Task.Run(() => ProcessDownloadAsync(state), CancellationToken.None);
+                    StartDownloadWorker(state);
+                    restarted = true;
                 }
             }
 
         SaveQueue();
-        return new DownloadActionResponse { Status = CloneTask(state).Status };
+        return new DownloadActionResponse { Status = CloneTask(state).Status, RetryStarted = restarted };
     }
 
     public Task<DownloadActionResponse> StopDownloadAsync(string taskId, CancellationToken cancellationToken = default)
@@ -387,6 +503,7 @@ public sealed partial class DownloadSchedulerService : IDisposable
                 state.PauseRequested = false;
                 state.Dto.Status = "stopping";
                 state.Dto.StatusText = "正在停止";
+                state.Dto.QueuePriority = 0;
                 state.StopSource.Cancel();
                 if (state.Worker is null)
                 {
@@ -594,19 +711,24 @@ public sealed partial class DownloadSchedulerService : IDisposable
 
     // ---- 下载执行 ----
 
-    private async Task ProcessDownloadAsync(NativeDownloadTask state)
+    private async Task ProcessDownloadAsync(NativeDownloadTask state, Task slot)
     {
         var token = state.StopSource.Token;
         var failures = new List<FailedChapterRecord>();
         var slotAcquired = false;
         try
         {
-            await WaitForScheduledStartAsync(state, token);
-            lock (state.Gate) { state.Dto.Status = "pending"; state.Dto.StatusText = "等待下载槽位"; }
-            await _taskGate.WaitAsync(() => _applicationSettings?.MaxConcurrentDownloadTasks ?? 2, token);
+            await slot;
             slotAcquired = true;
             JmMangaInfo? manga;
-            lock (state.Gate) manga = state.Manga;
+            lock (state.Gate)
+            {
+                token.ThrowIfCancellationRequested();
+                state.Dto.QueuePriority = 0;
+                state.Dto.Status = "running";
+                state.Dto.StatusText = "正在检查本地进度";
+                manga = state.Manga;
+            }
             if (manga is null)
             {
                 AppendLog(state, "info", "正在解析漫画链接...");
@@ -935,11 +1057,26 @@ public sealed partial class DownloadSchedulerService : IDisposable
         }
     }
 
+    private async Task WaitForDownloadSlotAsync(NativeDownloadTask state, CancellationToken cancellationToken)
+    {
+        await WaitForScheduledStartAsync(state, cancellationToken).ConfigureAwait(false);
+        Task slot;
+        lock (state.Gate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            state.Dto.Status = "pending";
+            state.Dto.StatusText = "等待下载槽位";
+            slot = _taskGate.WaitAsync(state.Dto.Id, state.Dto.QueuePriority, cancellationToken);
+        }
+        await slot.ConfigureAwait(false);
+    }
+
     private Task WaitForScheduledStartAsync(NativeDownloadTask state, CancellationToken cancellationToken) =>
         _scheduleWaiter.WaitAsync(scheduled =>
         {
             lock (state.Gate)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 state.Dto.Status = "scheduled";
                 state.Dto.StatusText = $"计划于 {scheduled:MM-dd HH:mm} 开始";
             }
@@ -1546,6 +1683,7 @@ public sealed partial class DownloadSchedulerService : IDisposable
                 MangaTitle = state.Dto.MangaTitle,
                 Status = state.Dto.Status,
                 StatusText = state.Dto.StatusText,
+                QueuePriority = state.Dto.QueuePriority,
                 Progress = state.Dto.Progress,
                 DownloadSpeedBytesPerSecond = speedIsFresh ? state.Dto.DownloadSpeedBytesPerSecond : 0,
                 LocalSkippedChapterCount = state.Dto.LocalSkippedChapterCount,
@@ -1649,47 +1787,6 @@ public sealed partial class DownloadSchedulerService : IDisposable
     }
 }
 
-internal sealed class DynamicDownloadTaskGate
-{
-    private readonly object _gate = new();
-    private int _active;
-    private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    public async Task WaitAsync(Func<int> limitProvider, CancellationToken cancellationToken)
-    {
-        while (true)
-        {
-            Task changed;
-            lock (_gate)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (_active < Math.Max(1, limitProvider())) { _active++; return; }
-                changed = _changed.Task;
-            }
-            await changed.WaitAsync(cancellationToken);
-        }
-    }
-
-    public void Release()
-    {
-        lock (_gate)
-        {
-            _active = Math.Max(0, _active - 1);
-            NotifyLimitChanged();
-        }
-    }
-
-    public void NotifyLimitChanged()
-    {
-        lock (_gate)
-        {
-            var previous = _changed;
-            _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            previous.TrySetResult();
-        }
-    }
-}
-
 /// <summary>设置变化只重排尚在等待定时的任务，不影响已进入下载队列的任务。</summary>
 internal sealed class DownloadScheduleWaiter
 {
@@ -1718,6 +1815,7 @@ internal sealed class DownloadScheduleWaiter
         while (true)
         {
             Task changed;
+            var scheduleChanged = false;
             var now = DateTimeOffset.Now;
             lock (_gate)
             {
@@ -1731,12 +1829,13 @@ internal sealed class DownloadScheduleWaiter
                     if (local <= now.LocalDateTime) local = local.AddDays(1);
                     scheduled = new DateTimeOffset(local);
                     observedChange = changed;
-                    reportSchedule(scheduled);
+                    scheduleChanged = true;
                 }
             }
+            if (scheduleChanged) reportSchedule(scheduled);
             var delay = scheduled - DateTimeOffset.Now;
             if (delay <= TimeSpan.Zero) return;
-            try { await changed.WaitAsync(delay, cancellationToken); }
+            try { await changed.WaitAsync(delay, cancellationToken).ConfigureAwait(false); }
             catch (TimeoutException) { /* 重新检查截止时间和同时发生的设置变更。 */ }
         }
     }

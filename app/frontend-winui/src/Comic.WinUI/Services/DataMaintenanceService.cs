@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Comic.WinUI.Models;
 using Comic.WinUI.Services.Native;
+using Microsoft.Extensions.Logging;
 
 namespace Comic.WinUI.Services;
 
@@ -11,20 +12,23 @@ public sealed record DataBackupPreview(DateTimeOffset CreatedAt, int AppFileCoun
 public sealed record DataRepairIssue(string Path, string Description, bool CanRepair, string? BackupHash = null, string? DamagedHash = null);
 
 /// <summary>仅处理白名单中的应用数据。恢复先暂存，进程启动时在服务加载前提交。</summary>
-public sealed class DataMaintenanceService
+public sealed partial class DataMaintenanceService : IDisposable
 {
     private const int MaxFileBytes = 8 * 1024 * 1024;
     private const int MaxBackupBytes = 64 * 1024 * 1024;
-    private static readonly string[] AppFiles = ["app-settings.json", "reading-progress.json", "reader-preferences.json", "search-history.json", "reading-bookmarks.json", "library-organization.json", "recent-archives.json"];
+    private static readonly string[] AppFiles = ["app-settings.json", "reading-progress.json", "reader-preferences.json", "search-history.json", "reading-bookmarks.json", "library-organization.json", "recent-archives.json", "library-follows.json"];
     private static readonly string[] StateFiles = ["task_history.json", "task_queue.json"];
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
     private readonly string _settingsDirectory;
     private readonly LibraryStorageService _library;
     private readonly DownloadSchedulerService _downloads;
 
-    public DataMaintenanceService(ApplicationSettingsService settings, LibraryStorageService library, DownloadSchedulerService downloads)
+    public DataMaintenanceService(ApplicationSettingsService settings, LibraryStorageService library,
+        DownloadSchedulerService downloads, ILogger<DataMaintenanceService>? logger = null)
     {
         _settingsDirectory = settings.SettingsDirectory;
+        _settings = settings;
+        _logger = logger;
         _library = library;
         _downloads = downloads;
     }
@@ -242,7 +246,7 @@ public sealed class DataMaintenanceService
         });
     }
 
-    private static void WriteBackup(string destination, string settingsDirectory, string root, CancellationToken token)
+    private static void WriteBackup(string destination, string settingsDirectory, string root, CancellationToken token, bool overwrite = true)
     {
         var files = new Dictionary<string, string>();
         foreach (var file in EnumerateDataFiles(settingsDirectory, root))
@@ -259,7 +263,7 @@ public sealed class DataMaintenanceService
             files.Add(file.Key, json);
         }
         if (files.Values.Sum(json => (long)Encoding.UTF8.GetByteCount(json)) > MaxBackupBytes) throw new InvalidDataException("备份数据超过 64 MB。");
-        WriteArchive(destination, NewManifest(root, files), files);
+        WriteArchive(destination, NewManifest(root, files), files, token, overwrite);
     }
 
     private static IEnumerable<(string Key, string Path)> EnumerateDataFiles(string settingsDirectory, string root)
@@ -290,7 +294,8 @@ public sealed class DataMaintenanceService
         Hashes = files.ToDictionary(file => file.Key, file => Hash(file.Value)),
     };
 
-    private static void WriteArchive(string destination, BackupManifest manifest, Dictionary<string, string> files)
+    private static void WriteArchive(string destination, BackupManifest manifest, Dictionary<string, string> files,
+        CancellationToken token = default, bool overwrite = true)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(destination))!);
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -302,11 +307,13 @@ public sealed class DataMaintenanceService
                     writer.Write(JsonSerializer.Serialize(manifest, Options));
                 foreach (var file in files)
                 {
+                    token.ThrowIfCancellationRequested();
                     using var writer = new StreamWriter(zip.CreateEntry(file.Key).Open(), new UTF8Encoding(false));
                     writer.Write(file.Value);
                 }
             }
-            File.Move(temporary, destination, true);
+            token.ThrowIfCancellationRequested();
+            File.Move(temporary, destination, overwrite);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
@@ -397,6 +404,7 @@ public sealed class DataMaintenanceService
                 "app/reading-progress.json" => JsonSerializer.Deserialize<ReadingProgressService.ReadingProgressDocument>(text, Options) is { } progress && ReadingProgressService.IsValid(progress),
                 "app/reading-bookmarks.json" => JsonSerializer.Deserialize<ReadingBookmarkService.BookmarkDocument>(text, Options) is { } bookmarks && ReadingBookmarkService.IsValid(bookmarks),
                 "app/library-organization.json" => JsonSerializer.Deserialize<LibraryOrganizationService.OrganizationDocument>(text, Options) is { } organization && LibraryOrganizationService.IsValid(organization),
+                "app/library-follows.json" => JsonSerializer.Deserialize<LibraryFollowService.FollowDocument>(text, Options) is { } follows && LibraryFollowService.IsValid(follows),
                 "app/recent-archives.json" => JsonSerializer.Deserialize<RecentArchiveService.RecentArchiveDocument>(text, Options) is { } archives && RecentArchiveService.IsValid(archives),
                 "app/reader-preferences.json" => JsonSerializer.Deserialize<ReaderPreferenceService.ReaderPreferenceDocument>(text, Options) is { Manga: not null, Shortcuts: not null },
                 "app/search-history.json" => JsonSerializer.Deserialize<List<SearchHistoryEntry>>(text, Options) is { } searches && searches.All(entry => entry is not null),

@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,6 +7,7 @@ namespace Comic.WinUI.Services;
 public sealed class AppUpdateService
 {
     private const string LatestReleaseUrl = "https://api.github.com/repos/Leisurely-Cloud/Comic/releases/latest";
+    private static readonly Version RunningVersion = typeof(AppUpdateService).Assembly.GetName().Version ?? new Version(0, 0, 0);
     private readonly HttpClient _httpClient;
     private readonly string _downloadDirectory;
     private readonly TimeSpan _downloadReadTimeout;
@@ -22,10 +22,11 @@ public sealed class AppUpdateService
         _downloadReadTimeout = downloadReadTimeout ?? TimeSpan.FromSeconds(30);
         if (_downloadReadTimeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(downloadReadTimeout));
-        _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
-            $"Comic-WinUI-Updater/{Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.0.0"}");
+        _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd($"Comic-WinUI-Updater/{CurrentVersion}");
         _httpClient.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
     }
+
+    public string CurrentVersion => RunningVersion.ToString(3);
 
     public async Task<AppUpdateInfo> CheckAsync(CancellationToken cancellationToken = default)
     {
@@ -35,14 +36,13 @@ public sealed class AppUpdateService
             await response.Content.ReadAsStringAsync(cancellationToken),
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
             ?? throw new InvalidOperationException("GitHub Release 返回内容无效。");
-        var current = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0);
         var latestText = release.TagName.TrimStart('v', 'V');
         var latest = Version.TryParse(latestText.Split('-', '+')[0], out var parsed) ? parsed : new Version(0, 0);
         var asset = release.Assets.FirstOrDefault(item =>
             item.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
             item.Name.Contains("Setup", StringComparison.OrdinalIgnoreCase));
         return new AppUpdateInfo(
-            current.ToString(3), release.TagName, latest > current, release.Name,
+            CurrentVersion, release.TagName, latest > RunningVersion, release.Name,
             release.Body, release.HtmlUrl, asset?.Name ?? string.Empty,
             asset?.BrowserDownloadUrl ?? string.Empty, asset?.Size ?? 0, asset?.Digest ?? string.Empty);
     }

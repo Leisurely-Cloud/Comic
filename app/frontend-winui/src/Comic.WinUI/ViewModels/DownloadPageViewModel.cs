@@ -57,6 +57,7 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         _applicationSettings = applicationSettings;
         _logger = logger;
         _dispatcherQueue = dispatcher;
+        Tasks.CollectionChanged += (_, _) => RefreshVisibleTasks();
         HistoryItems.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasHistoryItems));
         Comments.CollectionChanged += (_, _) =>
         {
@@ -75,6 +76,7 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _downloadPageDisposed = true;
+        RetryVisibleFailedTasksCommand.Cancel();
         _batchImport?.Dispose();
         CancelAndDispose(ref _subscriptionCts);
         CancelAndDispose(ref _searchCts);
@@ -381,26 +383,20 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         : "请先选择章节";
 
     [RelayCommand]
-    public async Task InitializeAsync(CancellationToken cancellationToken = default)
+    public Task InitializeAsync(CancellationToken cancellationToken = default)
+    {
+        DownloadNotice = string.Empty;
+        return RefreshTasksAsync(cancellationToken);
+    }
+
+    [RelayCommand]
+    public async Task RefreshTasksAsync(CancellationToken cancellationToken = default)
     {
         IsBusy = true;
         PageError = string.Empty;
-        DownloadNotice = string.Empty;
         try
         {
-            var list = await _backendClient.GetDownloadsAsync(cancellationToken);
-            Tasks.Clear();
-            foreach (var task in list.Items.Where(task => !_removedTaskIds.Contains(task.Id)))
-            {
-                var vm = DownloadTaskItemViewModel.FromDto(task);
-                vm.IsBatchMode = IsBatchMode;
-                AttachTaskSelectionHandlers(vm);
-                Tasks.Add(vm);
-            }
-
-            CurrentTask = SelectPreferredTask();
-            CurrentTaskId = CurrentTask?.Id ?? string.Empty;
-            OnPropertyChanged(nameof(TaskCountSummary));
+            await LoadTaskListAsync(cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -412,12 +408,18 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            PageError = $"初始化异常: {ex.Message}";
+            PageError = $"刷新任务失败：{ex.Message}";
         }
         finally
         {
             IsBusy = false;
         }
+    }
+
+    private async Task LoadTaskListAsync(CancellationToken cancellationToken)
+    {
+        var list = await _backendClient.GetDownloadsAsync(cancellationToken);
+        if (!_downloadPageDisposed) ApplyTaskList(list.Items);
     }
 
     [RelayCommand]
@@ -719,6 +721,8 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
     partial void OnIsBusyChanged(bool value)
     {
         OnPropertyChanged(nameof(CanStartDownload));
+        OnPropertyChanged(nameof(CanModifySelectedTasks));
+        RetryVisibleFailedTasksCommand.NotifyCanExecuteChanged();
     }
 
     partial void OnIsSearchingChanged(bool value)
@@ -1054,12 +1058,11 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
             ApplyDownloadNotice(task);
 
             UpsertTask(task);
-            CurrentTask = Tasks.FirstOrDefault(item => item.Id == task.Id) ?? SelectPreferredTask();
-            CurrentTaskId = task.Id;
+            CurrentTask = VisibleTasks.FirstOrDefault(item => item.Id == task.Id) ?? SelectPreferredTask();
             _lastEventId = 0;
             OnPropertyChanged(nameof(TaskCountSummary));
 
-            StartTaskSubscription(CurrentTaskId);
+            StartTaskSubscription(task.Id);
         }
         catch (OperationCanceledException)
         {
@@ -1165,21 +1168,14 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         IsBatchMode = !IsBatchMode;
         if (!IsBatchMode)
         {
-            foreach (var task in Tasks)
-            {
-                task.IsSelected = false;
-                foreach (var chapter in task.Chapters)
-                {
-                    chapter.IsSelected = false;
-                }
-            }
+            DeselectAllTasks();
         }
     }
 
     [RelayCommand]
     public void SelectAllTasks()
     {
-        foreach (var task in Tasks)
+        foreach (var task in VisibleTasks)
         {
             task.IsSelected = true;
         }
@@ -1188,14 +1184,7 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public void DeselectAllTasks()
     {
-        foreach (var task in Tasks)
-        {
-            task.IsSelected = false;
-            foreach (var chapter in task.Chapters)
-            {
-                chapter.IsSelected = false;
-            }
-        }
+        foreach (var task in Tasks) ClearTaskSelection(task);
     }
 
     [RelayCommand]
@@ -1295,9 +1284,9 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         }
     }
 
-    public int SelectedTaskCount => Tasks.Count(t => t.IsSelected);
+    public int SelectedTaskCount => VisibleTasks.Count(t => t.IsSelected);
 
-    public int SelectedDownloadChapterCount => Tasks.Sum(task => task.SelectedChapterCount);
+    public int SelectedDownloadChapterCount => VisibleTasks.Sum(task => task.SelectedChapterCount);
 
     public int SelectedBatchItemCount => SelectedTaskCount + SelectedDownloadChapterCount;
 
@@ -1312,18 +1301,14 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         {
             task.IsBatchMode = value;
         }
-        OnPropertyChanged(nameof(SelectedTaskCount));
-        OnPropertyChanged(nameof(SelectedDownloadChapterCount));
-        OnPropertyChanged(nameof(SelectedBatchItemCount));
-        OnPropertyChanged(nameof(SelectedBatchSummary));
-        OnPropertyChanged(nameof(HasSelectedTasks));
+        NotifyBatchSelectionChanged();
     }
 
     [RelayCommand]
     public async Task BatchStopAsync(CancellationToken cancellationToken = default)
     {
-        var selectedTaskIds = Tasks.Where(task => task.IsSelected).Select(task => task.Id).ToHashSet(StringComparer.Ordinal);
-        var selectedChapterGroups = Tasks
+        var selectedTaskIds = VisibleTasks.Where(task => task.IsSelected).Select(task => task.Id).ToHashSet(StringComparer.Ordinal);
+        var selectedChapterGroups = VisibleTasks
             .Where(task => !selectedTaskIds.Contains(task.Id) && task.HasSelectedChapters)
             .Select(task => new
             {
@@ -1391,8 +1376,8 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task BatchDeleteAsync(CancellationToken cancellationToken = default)
     {
-        var selectedTaskIds = Tasks.Where(task => task.IsSelected).Select(task => task.Id).ToHashSet(StringComparer.Ordinal);
-        var selectedChapterGroups = Tasks
+        var selectedTaskIds = VisibleTasks.Where(task => task.IsSelected).Select(task => task.Id).ToHashSet(StringComparer.Ordinal);
+        var selectedChapterGroups = VisibleTasks
             .Where(task => !selectedTaskIds.Contains(task.Id) && task.HasSelectedChapters)
             .Select(task => new
             {
@@ -1474,24 +1459,24 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
 
     [RelayCommand(CanExecute = nameof(CanPause))]
     public Task PauseAsync(CancellationToken cancellationToken = default)
-        => ExecuteTaskMutationAsync(() => _backendClient.PauseDownloadAsync(CurrentTaskId, cancellationToken));
+        => ExecuteTaskMutationAsync(_backendClient.PauseDownloadAsync, cancellationToken);
 
     [RelayCommand(CanExecute = nameof(CanResume))]
     public Task ResumeAsync(CancellationToken cancellationToken = default)
-        => ExecuteTaskMutationAsync(() => _backendClient.ResumeDownloadAsync(CurrentTaskId, cancellationToken));
+        => ExecuteTaskMutationAsync(_backendClient.ResumeDownloadAsync, cancellationToken);
 
     [RelayCommand(CanExecute = nameof(CanRetryCurrentTask))]
     public async Task RetryCurrentTaskAsync(CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(CurrentTaskId)) return;
+        var taskId = CurrentTaskId;
+        if (string.IsNullOrWhiteSpace(taskId)) return;
         PageError = string.Empty;
         try
         {
-            await _backendClient.RetryDownloadAsync(CurrentTaskId, cancellationToken);
-            var refreshed = await _backendClient.GetDownloadAsync(CurrentTaskId, cancellationToken);
+            await _backendClient.RetryDownloadAsync(taskId, cancellationToken);
+            var refreshed = await _backendClient.GetDownloadAsync(taskId, cancellationToken);
             UpsertTask(refreshed);
-            CurrentTask = Tasks.FirstOrDefault(item => item.Id == refreshed.Id) ?? SelectPreferredTask();
-            StartTaskSubscription(CurrentTaskId);
+            if (CurrentTaskId == taskId) StartTaskSubscription(taskId);
         }
         catch (OperationCanceledException)
         {
@@ -1506,17 +1491,55 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
-    public async Task RetryAllFailedTasksAsync(CancellationToken cancellationToken = default)
+    [RelayCommand(CanExecute = nameof(CanRetryVisibleFailedTasks))]
+    public async Task RetryVisibleFailedTasksAsync(CancellationToken cancellationToken = default)
     {
+        if (!CanRetryVisibleFailedTasks) return;
+
+        // The requested scope is fixed before retries change statuses or the displayed list.
+        var ids = VisibleFailedTasks.Select(task => task.Id).ToArray();
+        var started = new HashSet<string>(StringComparer.Ordinal);
+        var unavailable = 0;
+        var errors = new List<string>();
+        IsBusy = true;
+        PageError = string.Empty;
+        DownloadNotice = string.Empty;
         try
         {
-            var count = await _backendClient.RetryAllFailedDownloadsAsync(cancellationToken);
-            PageError = string.Empty;
-            DownloadNotice = count > 0 ? $"已统一重试 {count} 个失败任务。" : "当前没有可重试的失败任务。";
-            await InitializeAsync(cancellationToken);
+            foreach (var id in ids)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var result = await _backendClient.RetryDownloadAsync(id, cancellationToken);
+                    if (result.RetryStarted) started.Add(id);
+                    else unavailable++;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (Exception ex) { errors.Add(ex.Message); }
+            }
         }
-        catch (Exception ex) { PageError = $"统一重试失败：{ex.Message}"; }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        finally
+        {
+            try
+            {
+                if (!_downloadPageDisposed)
+                {
+                    await LoadTaskListAsync(CancellationToken.None);
+                    if (started.Contains(CurrentTaskId)) StartTaskSubscription(CurrentTaskId);
+                }
+            }
+            catch (Exception ex) { errors.Add($"刷新任务失败：{ex.Message}"); }
+            finally { IsBusy = false; }
+        }
+
+        if (_downloadPageDisposed) return;
+        DownloadNotice = $"已重试 {started.Count} 个任务" +
+            (unavailable > 0 ? $"，{unavailable} 个任务的状态已变化" : string.Empty) +
+            (cancellationToken.IsCancellationRequested ? "，其余操作已取消。" : "。");
+        if (errors.Count > 0)
+            PageError = $"{errors.Count} 项操作遇到问题。{errors[0]}";
     }
 
     public async Task<bool> RetryHistoryItemAsync(string historyId, CancellationToken cancellationToken = default)
@@ -1544,13 +1567,12 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
                 cancellationToken);
 
             UpsertTask(task);
-            CurrentTask = Tasks.FirstOrDefault(item => item.Id == task.Id) ?? SelectPreferredTask();
-            CurrentTaskId = task.Id;
+            CurrentTask = VisibleTasks.FirstOrDefault(item => item.Id == task.Id) ?? SelectPreferredTask();
             OnPropertyChanged(nameof(TaskCountSummary));
             DownloadNotice = failedChapters.Count > 0
                 ? $"正在重试《{history.DisplayTitle}》的 {failedChapters.Count} 个失败章节。"
                 : $"正在重新检查《{history.DisplayTitle}》的缺失章节。";
-            StartTaskSubscription(CurrentTaskId);
+            StartTaskSubscription(task.Id);
             return true;
         }
         catch (OperationCanceledException)
@@ -1573,9 +1595,21 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         }
     }
 
+    [RelayCommand(CanExecute = nameof(CanChangeQueuePriority))]
+    private Task ToggleQueuePriorityAsync(CancellationToken cancellationToken = default)
+    {
+        if (CurrentTask is not { CanChangeQueuePriority: true } item) return Task.CompletedTask;
+        PageError = string.Empty;
+        var prioritize = item.QueuePriority == 0;
+        return ExecuteTaskMutationAsync((taskId, token) => _backendClient.SetDownloadPriorityAsync(taskId, prioritize, token),
+            cancellationToken);
+    }
+
+    private bool CanChangeQueuePriority() => CurrentTask?.CanChangeQueuePriority == true;
+
     [RelayCommand(CanExecute = nameof(CanStop))]
     public Task StopAsync(CancellationToken cancellationToken = default)
-        => ExecuteTaskMutationAsync(() => _backendClient.StopDownloadAsync(CurrentTaskId, cancellationToken));
+        => ExecuteTaskMutationAsync(_backendClient.StopDownloadAsync, cancellationToken);
 
     private bool CanPause()
         => CurrentTask is not null && CurrentTask.Status is "running" or "dispatched";
@@ -1601,31 +1635,30 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         PauseCommand.NotifyCanExecuteChanged();
         ResumeCommand.NotifyCanExecuteChanged();
         RetryCurrentTaskCommand.NotifyCanExecuteChanged();
+        ToggleQueuePriorityCommand.NotifyCanExecuteChanged();
         StopCommand.NotifyCanExecuteChanged();
     }
 
     private void StartTaskSubscription(string taskId)
     {
-        if (string.IsNullOrWhiteSpace(taskId)) return;
+        if (_downloadPageDisposed || string.IsNullOrWhiteSpace(taskId)) return;
         CancelAndDispose(ref _subscriptionCts);
         _lastEventId = 0;
         _subscriptionCts = new CancellationTokenSource();
         _ = SubscribeToTaskAsync(taskId, _subscriptionCts.Token);
     }
 
-    private async Task ExecuteTaskMutationAsync(Func<Task> mutation)
+    private async Task ExecuteTaskMutationAsync(
+        Func<string, CancellationToken, Task<DownloadActionResponse>> mutation, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(CurrentTaskId))
-        {
-            return;
-        }
+        var taskId = CurrentTaskId;
+        if (string.IsNullOrWhiteSpace(taskId)) return;
 
         try
         {
-            await mutation();
-            var refreshed = await _backendClient.GetDownloadAsync(CurrentTaskId);
+            await mutation(taskId, cancellationToken);
+            var refreshed = await _backendClient.GetDownloadAsync(taskId, cancellationToken);
             UpsertTask(refreshed);
-            CurrentTask = Tasks.FirstOrDefault(item => item.Id == refreshed.Id) ?? SelectPreferredTask();
         }
         catch (OperationCanceledException)
         {
@@ -1692,13 +1725,10 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
 
             _dispatcherQueue.TryEnqueue(() =>
             {
+                if (_downloadPageDisposed || _removedTaskIds.Contains(dto.Id)) return;
                 UpsertTask(dto);
                 ApplyDownloadNotice(dto);
-                if (dto.Id == CurrentTaskId)
-                {
-                    CurrentTask = Tasks.FirstOrDefault(item => item.Id == dto.Id);
-                }
-                else if (CurrentTask is null)
+                if (CurrentTask is null)
                 {
                     CurrentTask = SelectPreferredTask();
                 }
@@ -1724,7 +1754,9 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var affectsList = existing.Status != dto.Status || existing.MangaTitle != dto.MangaTitle || existing.Url != dto.Url;
         existing.UpdateFrom(dto);
+        if (affectsList) RefreshVisibleTasks();
         if (ReferenceEquals(existing, CurrentTask))
         {
             NotifyTaskControlCanExecuteChanged();
@@ -1779,6 +1811,13 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SelectedBatchItemCount));
         OnPropertyChanged(nameof(SelectedBatchSummary));
         OnPropertyChanged(nameof(HasSelectedTasks));
+        OnPropertyChanged(nameof(CanModifySelectedTasks));
+    }
+
+    internal void SelectTask(string taskId)
+    {
+        if (VisibleTasks.FirstOrDefault(task => task.Id == taskId) is { } task)
+            CurrentTask = task;
     }
 
     private DownloadTaskItemViewModel? SelectPreferredTask()
@@ -1798,7 +1837,7 @@ public partial class DownloadPageViewModel : ObservableObject, IDisposable
             };
         }
 
-        return Tasks
+        return VisibleTasks
             .OrderBy(Rank)
             .ThenByDescending(item => item.Id, StringComparer.Ordinal)
             .FirstOrDefault();

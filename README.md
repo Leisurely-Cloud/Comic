@@ -22,14 +22,14 @@
 
 从上方链接下载安装包。运行需要：
 
-- [.NET 9 x64 Runtime](https://dotnet.microsoft.com/download/dotnet/9.0/runtime)
-- [Windows App Runtime 1.8 x64](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads-archive#windows-app-sdk-18)
+- [.NET 10 x64 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0/runtime)
+- [Windows App Runtime 2.7.0 x64](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)
 
 安装器会检查依赖，缺少时提供官方下载入口。
 
 ## 开发
 
-安装 [global.json](global.json) 指定的 .NET 9 SDK 后，在项目根目录执行：
+安装 [global.json](global.json) 指定的 .NET 10 SDK 后，在项目根目录执行：
 
 ```powershell
 .\start-winui.cmd

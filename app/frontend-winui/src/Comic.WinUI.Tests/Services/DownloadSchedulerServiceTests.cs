@@ -597,22 +597,30 @@ public sealed class DownloadSchedulerServiceTests
     }
 
     [TestMethod]
-    public async Task DynamicTaskGate_RespectsLimitAndReleasesWaitingTask()
+    public async Task DynamicTaskGate_UsesPriorityAndRestoresOriginalOrderWhenCleared()
     {
-        var gate = new DynamicDownloadTaskGate();
-        await gate.WaitAsync(() => 1, CancellationToken.None);
-        var secondEntered = false;
-        var second = Task.Run(async () =>
-        {
-            await gate.WaitAsync(() => 1, CancellationToken.None);
-            secondEntered = true;
-            gate.Release();
-        });
-        await Task.Delay(50);
-        Assert.IsFalse(secondEntered);
+        var gate = new DynamicDownloadTaskGate(() => 1);
+        await gate.WaitAsync("active", 0, CancellationToken.None);
+        var first = gate.WaitAsync("first", 0, CancellationToken.None);
+        var second = gate.WaitAsync("second", 0, CancellationToken.None);
+        var third = gate.WaitAsync("third", 0, CancellationToken.None);
+
+        Assert.IsTrue(gate.TrySetPriority("second", 1));
+        Assert.IsTrue(gate.TrySetPriority("third", 2));
+        Assert.IsFalse(gate.TrySetPriority("active", 3));
+        Assert.IsFalse(third.IsCompleted, "Setting priority must preserve the active task's slot.");
+        gate.Release();
+
+        await third.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsFalse(first.IsCompleted);
+        Assert.IsTrue(gate.TrySetPriority("second", 0));
+        gate.Release();
+
+        await first.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsFalse(second.IsCompleted);
         gate.Release();
         await second.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.IsTrue(secondEntered);
+        gate.Release();
     }
 
     [TestMethod]
@@ -649,6 +657,7 @@ public sealed class DownloadSchedulerServiceTests
         } while (timeout.Elapsed < TimeSpan.FromSeconds(2));
 
         Assert.AreEqual("scheduled", snapshot.Status);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.SetDownloadPriorityAsync(task.Id, true));
         await service.StopDownloadAsync(task.Id);
         var stopped = await WaitUntilTerminalAsync(service, task.Id);
         Assert.AreEqual("stopped", stopped.Status);
@@ -658,10 +667,10 @@ public sealed class DownloadSchedulerServiceTests
     [TestMethod]
     public async Task DynamicTaskGate_IncreasedLimitWakesWaitersWithoutRelease()
     {
-        var gate = new DynamicDownloadTaskGate();
         var limit = 1;
-        await gate.WaitAsync(() => limit, CancellationToken.None);
-        var second = gate.WaitAsync(() => limit, CancellationToken.None);
+        var gate = new DynamicDownloadTaskGate(() => limit);
+        await gate.WaitAsync("active", 0, CancellationToken.None);
+        var second = gate.WaitAsync("second", 0, CancellationToken.None);
         Assert.IsFalse(second.IsCompleted);
         limit = 2;
         gate.NotifyLimitChanged();
@@ -673,10 +682,12 @@ public sealed class DownloadSchedulerServiceTests
     [TestMethod]
     public async Task DynamicTaskGate_DecreasedLimitLetsActiveTasksFinish()
     {
-        var gate = new DynamicDownloadTaskGate();
-        await gate.WaitAsync(() => 2, CancellationToken.None);
-        await gate.WaitAsync(() => 2, CancellationToken.None);
-        var third = gate.WaitAsync(() => 1, CancellationToken.None);
+        var limit = 2;
+        var gate = new DynamicDownloadTaskGate(() => limit);
+        await gate.WaitAsync("first", 0, CancellationToken.None);
+        await gate.WaitAsync("second", 0, CancellationToken.None);
+        limit = 1;
+        var third = gate.WaitAsync("third", 0, CancellationToken.None);
         gate.NotifyLimitChanged();
         gate.Release();
         Assert.IsFalse(third.IsCompleted);
@@ -688,16 +699,59 @@ public sealed class DownloadSchedulerServiceTests
     [TestMethod]
     public async Task DynamicTaskGate_CancelledWaiterDoesNotConsumeSlot()
     {
-        var gate = new DynamicDownloadTaskGate();
+        var gate = new DynamicDownloadTaskGate(() => 1);
         using var stop = new CancellationTokenSource();
-        await gate.WaitAsync(() => 1, CancellationToken.None);
-        var cancelled = gate.WaitAsync(() => 1, stop.Token);
+        await gate.WaitAsync("active", 0, CancellationToken.None);
+        var cancelled = gate.WaitAsync("cancelled", 1, stop.Token);
         stop.Cancel();
         await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => cancelled);
         gate.Release();
-        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => gate.WaitAsync(() => 1, stop.Token));
-        await gate.WaitAsync(() => 1, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => gate.WaitAsync("cancelled-again", 0, stop.Token));
+        await gate.WaitAsync("next", 0, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
         gate.Release();
+    }
+
+    [TestMethod]
+    public async Task PrioritizeQueuedDownload_ChangesNextRequestAndWritesTheQueue()
+    {
+        using var handler = new FakeHttpMessageHandler(async (_, token) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        });
+        var settings = new ApplicationSettingsService(Path.Combine(_container, "priority-settings"));
+        settings.UpdateDownloadPlan(1, 0, false, TimeSpan.Zero);
+        using var library = TestServiceFactory.CreateLibrary(_storageRoot);
+        using var jm = TestServiceFactory.CreateOfflineJmComic(handler);
+        using var service = TestServiceFactory.CreateScheduler(jm, library, settings);
+
+        var active = await service.CreateDownloadAsync(new DownloadCreateRequest { Url = "98101" });
+        await handler.WaitForRequestAsync(TimeSpan.FromSeconds(3));
+        var first = await service.CreateDownloadAsync(new DownloadCreateRequest { Url = "98102" });
+        var promoted = await service.CreateDownloadAsync(new DownloadCreateRequest { Url = "98103" });
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.SetDownloadPriorityAsync(active.Id, true));
+        await service.SetDownloadPriorityAsync(promoted.Id, true);
+
+        Assert.AreEqual("running", (await service.GetDownloadAsync(active.Id)).Status);
+        Assert.AreEqual("pending", (await service.GetDownloadAsync(first.Id)).Status);
+        Assert.IsTrue((await service.GetDownloadAsync(promoted.Id)).QueuePriority > 0);
+        var queuePath = Path.Combine(_storageRoot, ".comic_state", "task_queue.json");
+        using (var queue = System.Text.Json.JsonDocument.Parse(File.ReadAllText(queuePath)))
+        {
+            var task = queue.RootElement.EnumerateArray().Select(item => item.GetProperty("task"))
+                .Single(item => item.GetProperty("id").GetString() == promoted.Id);
+            Assert.IsTrue(task.GetProperty("queue_priority").GetInt64() > 0);
+        }
+
+        await service.StopDownloadAsync(active.Id);
+        await WaitForStatusAsync(service, promoted.Id, task => task.Status == "running");
+        Assert.AreEqual(0L, (await service.GetDownloadAsync(promoted.Id)).QueuePriority);
+        Assert.AreEqual("pending", (await service.GetDownloadAsync(first.Id)).Status);
+        await service.StopDownloadAsync(first.Id);
+        await service.StopDownloadAsync(promoted.Id);
+        await WaitUntilTerminalAsync(service, active.Id);
+        await WaitUntilTerminalAsync(service, first.Id);
+        await WaitUntilTerminalAsync(service, promoted.Id);
     }
 
     [TestMethod]

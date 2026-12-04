@@ -20,10 +20,19 @@ public partial class DownloadTaskItemViewModel : ObservableObject
     public partial string MangaTitle { get; set; } = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanChangeQueuePriority))]
     public partial string Status { get; set; } = string.Empty;
 
     [ObservableProperty]
     public partial string StatusText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(QueuePriorityActionText))]
+    public partial long QueuePriority { get; set; }
+
+    public bool CanChangeQueuePriority => Status == "pending";
+
+    public string QueuePriorityActionText => QueuePriority > 0 ? "取消优先" : "优先下载";
 
     [ObservableProperty]
     public partial double Progress { get; set; }
@@ -49,7 +58,9 @@ public partial class DownloadTaskItemViewModel : ObservableObject
 
     public string StatusLabel => Status switch
     {
-        "pending" => "等待中",
+        "pending" => QueuePriority > 0 ? "优先等待" : "等待中",
+        "scheduled" => "定时等待",
+        "dispatched" => "等待中",
         "running" => "下载中",
         "paused" => "已暂停",
         "pausing" => "暂停中",
@@ -57,7 +68,7 @@ public partial class DownloadTaskItemViewModel : ObservableObject
         "stopped" => "已停止",
         "completed" => "已完成",
         "partial" => "部分完成",
-        "failed" => "失败",
+        "failed" or "failed_to_dispatch" => "失败",
         _ => Status,
     };
 
@@ -111,6 +122,7 @@ public partial class DownloadTaskItemViewModel : ObservableObject
         MangaTitle = dto.MangaTitle;
         Status = dto.Status;
         StatusText = dto.StatusText;
+        QueuePriority = dto.QueuePriority;
         Progress = dto.Progress;
         DownloadSpeedBytesPerSecond = dto.DownloadSpeedBytesPerSecond;
         TaskError = dto.TaskError;

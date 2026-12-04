@@ -154,6 +154,51 @@ public sealed class DownloadRecoveryTests
     }
 
     [TestMethod]
+    public async Task AutomaticRecovery_UsesPersistedPriorityThenOriginalQueueOrder()
+    {
+        var settings = TestServiceFactory.CreateSettings(Path.Combine(_root, "settings"));
+        settings.UpdateResumeDownloadsOnStartup(true);
+        settings.UpdateDownloadPlan(1, 0, false, TimeSpan.Zero);
+        using var library = TestServiceFactory.CreateLibrary(Path.Combine(_root, "library"));
+        AtomicJsonFile.Write(Path.Combine(library.StorageRoot, ".comic_state", "task_queue.json"), new[]
+        {
+            new { Request = new DownloadCreateRequest { Url = "98101" }, Task = new DownloadTaskDto { Id = "first", Status = "pending" }, Order = 1 },
+            new { Request = new DownloadCreateRequest { Url = "98102" }, Task = new DownloadTaskDto { Id = "second", Status = "pending" }, Order = 2 },
+            new { Request = new DownloadCreateRequest { Url = "98103" }, Task = new DownloadTaskDto { Id = "chosen", Status = "pending", QueuePriority = 42 }, Order = 3 },
+        });
+        using var handler = new FakeHttpMessageHandler(async (_, token) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        });
+        using var jm = TestServiceFactory.CreateOfflineJmComic(handler);
+        using var service = TestServiceFactory.CreateScheduler(jm, library, settings);
+
+        await handler.WaitForRequestAsync(TimeSpan.FromSeconds(3));
+        Assert.AreEqual("running", (await service.GetDownloadAsync("chosen")).Status);
+        Assert.AreEqual("pending", (await service.GetDownloadAsync("first")).Status);
+        Assert.AreEqual("pending", (await service.GetDownloadAsync("second")).Status);
+
+        await service.SetDownloadPriorityAsync("second", true);
+        Assert.IsTrue((await service.GetDownloadAsync("second")).QueuePriority > 0);
+        await service.SetDownloadPriorityAsync("second", false);
+        await service.StopDownloadAsync("chosen");
+
+        var timeout = System.Diagnostics.Stopwatch.StartNew();
+        while ((await service.GetDownloadAsync("first")).Status == "pending" && timeout.Elapsed < TimeSpan.FromSeconds(3))
+            await Task.Delay(10);
+        Assert.AreEqual("running", (await service.GetDownloadAsync("first")).Status);
+        Assert.AreEqual("pending", (await service.GetDownloadAsync("second")).Status);
+
+        await service.StopDownloadAsync("second");
+        await service.StopDownloadAsync("first");
+        while ((await service.GetDownloadsAsync()).Items.Any(item => item.Status == "stopping") &&
+            timeout.Elapsed < TimeSpan.FromSeconds(6))
+            await Task.Delay(10);
+        Assert.IsTrue((await service.GetDownloadsAsync()).Items.All(item => item.Status == "stopped"));
+    }
+
+    [TestMethod]
     public void LocalCompleteness_DoesNotSkipMissingOrEmptyImagesAndMetadataKeepsFavorite()
     {
         using var library = TestServiceFactory.CreateLibrary(_root);

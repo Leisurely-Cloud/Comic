@@ -7,7 +7,7 @@ using System.Text.Json;
 namespace Comic.WinUI.Services;
 
 /// <summary>Local-only virtual shelves and tags; never moves files or changes official favorites.</summary>
-public sealed class LibraryOrganizationService
+public sealed partial class LibraryOrganizationService
 {
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true, WriteIndented = true };
     private readonly object _gate = new();
@@ -37,7 +37,12 @@ public sealed class LibraryOrganizationService
                 throw new ArgumentException("已存在同名书架。");
             if (id is not null && !_document.Shelves.Any(shelf => shelf.Id == id)) throw new ArgumentException("书架已不存在。");
             var shelf = new LocalBookshelf(id ?? Guid.NewGuid().ToString("N"), name);
-            Commit(new() { Shelves = _document.Shelves.Where(item => item.Id != shelf.Id).Append(shelf).ToList(), Books = _document.Books });
+            Commit(new()
+            {
+                Shelves = _document.Shelves.Where(item => item.Id != shelf.Id).Append(shelf).ToList(),
+                Books = _document.Books,
+                LastRuleAssignment = _document.LastRuleAssignment,
+            });
             return shelf;
         }
     }
@@ -49,6 +54,7 @@ public sealed class LibraryOrganizationService
             {
                 Shelves = _document.Shelves.Where(shelf => shelf.Id != id).ToList(),
                 Books = _document.Books.Select(book => book with { ShelfIds = book.ShelfIds.Where(shelf => shelf != id).ToArray() }).ToList(),
+                LastRuleAssignment = _document.LastRuleAssignment?.ShelfId == id ? null : _document.LastRuleAssignment,
             });
     }
 
@@ -79,6 +85,7 @@ public sealed class LibraryOrganizationService
                 Shelves = _document.Shelves,
                 Books = _document.Books.Where(book => !keys.Contains(book.Manga, StringComparer.OrdinalIgnoreCase))
                     .Concat(keys.Select(key => new LocalBookOrganization(key, shelves, normalizedTags))).ToList(),
+                LastRuleAssignment = PreserveUndoOutside(keys),
             });
         }
     }
@@ -114,12 +121,16 @@ public sealed class LibraryOrganizationService
         && document.Shelves.Select(shelf => shelf.Id).Distinct().Count() == document.Shelves.Count
         && document.Books.All(book => book is not null && PersonalLibraryIdentity.IsValid(book.Manga) && book.ShelfIds is not null
             && book.ShelfIds.All(id => document.Shelves.Any(shelf => shelf.Id == id)) && book.Tags is not null
-            && book.Tags.Length <= 20 && book.Tags.All(tag => !string.IsNullOrWhiteSpace(tag) && tag.Length <= 40));
+            && book.Tags.Length <= 20 && book.Tags.All(tag => !string.IsNullOrWhiteSpace(tag) && tag.Length <= 40))
+        && (document.LastRuleAssignment is null || document.LastRuleAssignment is { Manga.Length: > 0 } undo
+            && !string.IsNullOrWhiteSpace(undo.Id) && document.Shelves.Any(shelf => shelf.Id == undo.ShelfId)
+            && undo.Manga.All(PersonalLibraryIdentity.IsValid));
 
     internal sealed class OrganizationDocument
     {
         public List<LocalBookshelf> Shelves { get; set; } = [];
         public List<LocalBookOrganization> Books { get; set; } = [];
+        public RuleAssignment? LastRuleAssignment { get; set; }
     }
 }
 

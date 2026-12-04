@@ -28,9 +28,10 @@ public sealed class ReaderService
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (IsArchivePath(rootDir)) return _archiveReader.GetReaderChaptersAsync(rootDir, cancellationToken);
-        var resolvedRoot = _library.ResolveLibraryRoot(rootDir);
-        var metadata = _library.LoadLibraryMetadata(resolvedRoot);
-        var chapters = _library.EnumerateChapterContents(resolvedRoot)
+        var resolvedRoot = _library.ResolveReadableLibraryRoot(rootDir);
+        var mounted = _library.FindExternalRoot(resolvedRoot) is not null;
+        var metadata = _library.LoadReadableLibraryMetadata(resolvedRoot, skipLinks: mounted);
+        var chapters = _library.EnumerateChapterContents(resolvedRoot, skipLinks: mounted)
             .OrderBy(item => LibraryStorageService.ChapterOrder(item.Directory.Name))
             .ThenBy(item => item.Directory.Name, StringComparer.OrdinalIgnoreCase)
             .Select(item => new ReaderChapterDto
@@ -52,7 +53,10 @@ public sealed class ReaderService
         cancellationToken.ThrowIfCancellationRequested();
         if (IsArchivePath(rootDir)) return _archiveReader.GetChapterImagesAsync(rootDir, chapterDirectoryName, cancellationToken);
         var chapterDirectory = _library.ResolveChapterDirectory(rootDir, chapterDirectoryName);
-        return Task.FromResult(new ReaderImagesResponse { Images = _library.EnumerateImages(chapterDirectory) });
+        return Task.FromResult(new ReaderImagesResponse
+        {
+            Images = _library.EnumerateImages(chapterDirectory, skipLinks: _library.FindExternalRoot(chapterDirectory) is not null),
+        });
     }
 
     public Task<byte[]> GetImageBytesAsync(string imagePath, CancellationToken cancellationToken = default) =>

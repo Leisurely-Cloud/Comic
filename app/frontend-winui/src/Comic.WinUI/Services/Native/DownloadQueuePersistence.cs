@@ -56,8 +56,10 @@ public sealed partial class DownloadSchedulerService
             item.Task.DownloadSpeedBytesPerSecond = 0;
             var resume = _applicationSettings?.ResumeDownloadsOnStartup == true && item.Task.Status is ("running" or "pending" or "scheduled");
             if (item.Task.Status == "stopping") item.Task.Status = "stopped";
-            if (!IsTerminal(item.Task.Status))
+            if (IsTerminal(item.Task.Status)) item.Task.QueuePriority = 0;
+            else
             {
+                item.Task.QueuePriority = Math.Max(0, item.Task.QueuePriority);
                 item.Task.Status = resume ? "pending" : "paused";
                 item.Task.StatusText = resume ? "已恢复任务，等待检查本地进度与下载计划" : "已恢复任务，点击继续后检查本地进度与下载计划";
             }
@@ -68,8 +70,17 @@ public sealed partial class DownloadSchedulerService
                 _creationOrder[item.Task.Id] = Interlocked.Increment(ref _creationSequence);
             else state.Dispose();
         }
-        foreach (var state in _downloads.Values.Where(state => state.Dto.Status == "pending"))
-            state.Worker = Task.Run(() => ProcessDownloadAsync(state), CancellationToken.None);
+        var ordered = _downloads.Values.OrderBy(state => _creationOrder[state.Dto.Id]).ToArray();
+        // Rebase persisted priority values before issuing new ones.
+        foreach (var state in ordered.Where(state => state.Dto.QueuePriority > 0).OrderBy(state => state.Dto.QueuePriority))
+            state.Dto.QueuePriority = ++_queuePrioritySequence;
+        _taskGate.SetAdmissionsPaused(true);
+        try
+        {
+            foreach (var state in ordered.Where(state => state.Dto.Status == "pending"))
+                StartDownloadWorker(state);
+        }
+        finally { _taskGate.SetAdmissionsPaused(false); }
     }
 
     internal static bool IsValidQueueItem(QueueItem? item) =>

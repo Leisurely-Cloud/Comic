@@ -16,7 +16,7 @@
         </Grid.RowDefinitions>
         <TextBlock Text="支持数字编号、JM123 或 https://站点/album/123 链接。每行一条，也可用空格、逗号或分号分隔；最多 100 条（重复条目也计入），同一漫画自动去重。批量导入会选择每部漫画的全部章节。"
                    TextWrapping="Wrap" FontSize="12" Opacity="0.8" />
-        <TextBox Grid.Row="1" Text="{Binding InputText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+        <TextBox x:Name="BatchInputBox" Grid.Row="1" Text="{Binding InputText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                  AcceptsReturn="True" TextWrapping="Wrap" Height="100" MaxLength="32768"
                  IsEnabled="{Binding IsIdle}" PlaceholderText="123456&#x0a;JM234567&#x0a;https://站点/album/345678"
                  AutomationProperties.Name="批量导入编号或链接" />

@@ -24,7 +24,7 @@ dotnet build .\app\frontend-winui\src\Comic.WinUI\Comic.WinUI.csproj -c Debug -r
 
 应用启动后，核心服务随界面进程一起就绪，不需要配置地址或管理独立后端进程。
 
-应用采用框架依赖部署；运行发布版本的电脑需要预先安装 .NET 9 x64 Runtime 和 Windows App Runtime 1.8 x64。
+应用采用框架依赖部署；运行发布版本的电脑需要预先安装 .NET 10 x64 Runtime 和 Windows App Runtime 2.7.0 x64。
 
 ## 测试
 

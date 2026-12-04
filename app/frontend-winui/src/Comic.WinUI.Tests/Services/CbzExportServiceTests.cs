@@ -75,6 +75,122 @@ public sealed class CbzExportServiceTests
     }
 
     [TestMethod]
+    public async Task BatchExport_ProducesWholeBookAndContinuesAfterMissingOrExistingTargets()
+    {
+        File.WriteAllText(Path.Combine(_mangaRoot, "元数据.json"),
+            """{"manga_title":"同名漫画","manga_url":"https://18comic.vip/album/100"}""");
+        var anotherChapter = Path.Combine(_mangaRoot, "002_第二话");
+        Directory.CreateDirectory(anotherChapter);
+        File.WriteAllBytes(Path.Combine(anotherChapter, "001.jpg"), [5, 6, 7]);
+
+        var externalRoot = Path.Combine(_container, "external");
+        var externalBook = Path.Combine(externalRoot, "同名作品另一部");
+        var externalChapter = Path.Combine(externalBook, "01");
+        Directory.CreateDirectory(externalChapter);
+        File.WriteAllBytes(Path.Combine(externalChapter, "001.png"), [8, 9]);
+        File.WriteAllText(Path.Combine(externalBook, "元数据.json"),
+            """{"manga_title":"同名漫画","manga_url":"https://18comic.vip/album/101"}""");
+
+        var output = Path.Combine(_container, "output");
+        Directory.CreateDirectory(output);
+        var prior = Path.Combine(output, "JM100 - 同名漫画.cbz");
+        File.WriteAllBytes(prior, [11, 12, 13]);
+        using var library = TestServiceFactory.CreateLibrary(_storageRoot);
+        library.MountExternalFolder(externalRoot);
+        using var exporter = TestServiceFactory.CreateExporter(library);
+
+        var missing = Path.Combine(_storageRoot, "已移动");
+        var request = await exporter.ExportBatchCbzAsync([_mangaRoot, missing, externalBook], output);
+        var status = await WaitUntilFinishedAsync(exporter, request.TaskId);
+        Assert.AreEqual("completed", status.Status);
+        Assert.AreEqual(3, status.ProcessedBooks);
+        Assert.AreEqual(1, status.ExportedCount);
+        Assert.AreEqual(1, status.SkippedExistingCount);
+        Assert.AreEqual("已移动", status.FailedBooks.Single().Title);
+        CollectionAssert.AreEqual(new byte[] { 11, 12, 13 }, File.ReadAllBytes(prior));
+
+        var fromExternal = Path.Combine(output, "JM101 - 同名漫画.cbz");
+        using (var cbz = ZipFile.OpenRead(fromExternal))
+            Assert.IsNotNull(cbz.GetEntry("01/001.png"));
+        Assert.AreEqual(0, Directory.GetFiles(externalBook, "*.cbz", SearchOption.AllDirectories).Length);
+
+        var anotherOutput = Path.Combine(_container, "clean-output");
+        Directory.CreateDirectory(anotherOutput);
+        request = await exporter.ExportBatchCbzAsync([_mangaRoot, _mangaRoot], anotherOutput);
+        status = await WaitUntilFinishedAsync(exporter, request.TaskId);
+        Assert.AreEqual(1, status.TotalBooks);
+        var exported = Directory.GetFiles(anotherOutput, "*.cbz").Single();
+        using (var cbz = ZipFile.OpenRead(exported))
+        {
+            CollectionAssert.AreEqual(new[] { "001_第一话/001.jpg", "002_第二话/001.jpg", "ComicInfo.xml" },
+                cbz.Entries.Select(entry => entry.FullName).ToArray());
+            using var metadata = cbz.GetEntry("ComicInfo.xml")!.Open();
+            var info = XDocument.Load(metadata);
+            Assert.AreEqual("2", info.Root?.Element("PageCount")?.Value);
+            Assert.AreEqual("2", info.Root?.Element("Count")?.Value);
+        }
+
+        var reader = new ArchiveReaderService();
+        var chapters = await reader.OpenAsync(exported);
+        try
+        {
+            Assert.AreEqual(2, chapters.Chapters.Count);
+            var pages = await reader.GetChapterImagesAsync(exported, chapters.Chapters[1].DirName);
+            CollectionAssert.AreEqual(new byte[] { 5, 6, 7 }, await reader.GetImageBytesAsync(pages.Images.Single()));
+        }
+        finally { reader.Close(exported); }
+    }
+
+    [TestMethod]
+    public async Task BatchExport_RejectsOutputWithinSourcesOrAnExternalMount()
+    {
+        var external = Path.Combine(_container, "external");
+        Directory.CreateDirectory(external);
+        using var library = TestServiceFactory.CreateLibrary(_storageRoot);
+        library.MountExternalFolder(external);
+        using var exporter = TestServiceFactory.CreateExporter(library);
+
+        foreach (var output in new[] { _mangaRoot, _chapterRoot, external })
+        {
+            var request = await exporter.ExportBatchCbzAsync([_mangaRoot], output);
+            var status = await WaitUntilFinishedAsync(exporter, request.TaskId);
+            Assert.AreEqual("failed", status.Status);
+            Assert.AreEqual(0, status.ExportedCount);
+            Assert.AreEqual(0, Directory.GetFiles(output, "*.cbz", SearchOption.AllDirectories).Length);
+        }
+    }
+
+    [TestMethod]
+    public async Task BatchExport_CancelsCurrentBookAndKeepsAlreadyCommittedArchives()
+    {
+        var largeRoot = Path.Combine(_storageRoot, "长篇");
+        var chapter = Path.Combine(largeRoot, "001");
+        Directory.CreateDirectory(chapter);
+        var page = new byte[4096];
+        for (var i = 0; i < 1600; i++) File.WriteAllBytes(Path.Combine(chapter, $"{i:D4}.jpg"), page);
+        var output = Path.Combine(_container, "batch-output");
+        Directory.CreateDirectory(output);
+        using var library = TestServiceFactory.CreateLibrary(_storageRoot);
+        using var exporter = TestServiceFactory.CreateExporter(library);
+        var request = await exporter.ExportBatchCbzAsync([_mangaRoot, largeRoot], output);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var status = await exporter.GetExportProgressAsync(request.TaskId, timeout.Token);
+        while (status.Status == "running" && (status.CurrentPage == 0 || status.ProcessedBooks == 0))
+        {
+            await Task.Delay(5, timeout.Token);
+            status = await exporter.GetExportProgressAsync(request.TaskId, timeout.Token);
+        }
+
+        Assert.IsTrue(await exporter.CancelExportAsync(request.TaskId, timeout.Token));
+        status = await WaitUntilFinishedAsync(exporter, request.TaskId);
+        Assert.AreEqual("cancelled", status.Status);
+        Assert.AreEqual(1, status.ExportedCount);
+        CollectionAssert.AreEqual(new[] { "测试漫画.cbz" }, Directory.GetFiles(output, "*.cbz").Select(Path.GetFileName).ToArray());
+        Assert.AreEqual(0, Directory.GetFiles(output, "*.tmp").Length);
+    }
+
+    [TestMethod]
     public async Task ExportCbz_LargeImagePayloadsRoundTripWithoutChanges()
     {
         // 固定随机数据模拟已压缩图片，校验打包字节并记录本机耗时；不设依赖机器速度的断言。

@@ -764,7 +764,7 @@ public partial class ReaderPageViewModel : ObservableObject
         // A chapter index, thumbnail or preloaded byte array does not mean a page was readable.
         // Best-effort history persistence must not interrupt reading if the settings disk is full.
         _archiveRecorded = true;
-        _recentArchives.RecordOpened(_archivePath);
+        _recentArchives.RecordOpened(_archivePath, MangaTitle);
     }
 
     private bool IsCurrentPagedRequest(int requestId, CancellationToken token) =>
@@ -1041,6 +1041,10 @@ public partial class ReaderStripImageItemViewModel : ObservableObject
 
     [ObservableProperty]
     public partial BitmapImage? Image { get; set; }
+
+    public double DisplayMinimumHeight => ReaderLayoutCalculator.StripItemMinHeight(Image is not null);
+
+    partial void OnImageChanged(BitmapImage? value) => OnPropertyChanged(nameof(DisplayMinimumHeight));
 
     [ObservableProperty]
     public partial bool IsLoading { get; set; }

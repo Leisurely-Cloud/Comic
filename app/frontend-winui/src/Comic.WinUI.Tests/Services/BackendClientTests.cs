@@ -5,6 +5,7 @@ using System.Text.Json;
 using Comic.WinUI.Models;
 using Comic.WinUI.Services;
 using Comic.WinUI.Services.Native;
+using Comic.WinUI.ViewModels;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Comic.WinUI.Tests.Services;
@@ -194,6 +195,90 @@ public sealed class BackendClientTests
         Assert.AreEqual(0, response.FailedCount);
         Assert.AreEqual(1, handler.RequestedUris.Count);
         Assert.IsFalse(usedCallerContext, "检查流程不能占用调用方的界面上下文。");
+    }
+
+    [TestMethod]
+    public async Task LibraryUpdates_OnlyFollowedChecksMatchingMangaAndPreservesOtherMarkers()
+    {
+        CreateJmLibrarySample("123");
+        CreateJmLibrarySample("456");
+        using var handler = new FakeHttpMessageHandler(request => BuildUpdateResponse(request));
+        using var jm = TestServiceFactory.CreateOfflineJmComic(handler);
+        var settings = TestServiceFactory.CreateSettings(Path.Combine(_container, "settings"));
+        using var library = TestServiceFactory.CreateLibrary(_storageRoot);
+        using var scheduler = TestServiceFactory.CreateScheduler(jm, library);
+        using var exporter = TestServiceFactory.CreateExporter(library);
+        var client = TestServiceFactory.CreateClient(jm, scheduler, library, exporter, TestServiceFactory.CreateReader(library), settings);
+        var empty = await client.CheckLibraryUpdatesAsync(onlyFollowed: true, progress: null);
+        Assert.AreEqual(0, empty.CheckedCount);
+        Assert.AreEqual(0, handler.RequestedUris.Count);
+        client.LibraryFollows.SetFollowing("456", "关注漫画", true);
+
+        var scoped = await client.CheckLibraryUpdatesAsync(onlyFollowed: true, progress: null);
+        Assert.AreEqual(1, scoped.CheckedCount);
+        Assert.IsTrue(scoped.Items.Single().HasUpdate);
+        StringAssert.Contains(handler.RequestedUris.Single(), "id=456");
+
+        var all = await client.CheckLibraryUpdatesAsync();
+        Assert.AreEqual(2, all.Items.Count(item => item.HasUpdate));
+        await client.CheckLibraryUpdatesAsync(onlyFollowed: true, progress: null);
+        var marked = await client.GetLibraryAsync(updatesOnly: true);
+        CollectionAssert.AreEquivalent(new[] { "123", "456" }, marked.Items.Select(item => item.MangaId).ToArray());
+    }
+
+    [TestMethod]
+    public async Task UpdateCenter_CancelPreservesLastCompletedResults()
+    {
+        CreateJmLibrarySample("123");
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new FakeHttpMessageHandler(async (request, token) =>
+        {
+            if (request.RequestUri!.Query.Contains("id=456", StringComparison.Ordinal))
+            {
+                secondStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            return BuildUpdateResponse(request);
+        });
+        using var jm = TestServiceFactory.CreateOfflineJmComic(handler);
+        var settings = TestServiceFactory.CreateSettings(Path.Combine(_container, "settings"));
+        using var library = TestServiceFactory.CreateLibrary(_storageRoot);
+        using var scheduler = TestServiceFactory.CreateScheduler(jm, library);
+        using var exporter = TestServiceFactory.CreateExporter(library);
+        var client = TestServiceFactory.CreateClient(jm, scheduler, library, exporter, TestServiceFactory.CreateReader(library), settings);
+        var viewModel = new UpdateCenterPageViewModel(client);
+
+        await viewModel.CheckUpdatesCommand.ExecuteAsync(null);
+        var previous = viewModel.Items.Single();
+        CreateJmLibrarySample("456");
+        library.InvalidateLibraryCache();
+
+        var checking = viewModel.CheckUpdatesCommand.ExecuteAsync(null);
+        try
+        {
+            await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(viewModel.IsChecking);
+            Assert.AreSame(previous, viewModel.Items.Single());
+        }
+        finally { viewModel.CheckUpdatesCancelCommand.Execute(null); }
+        await checking.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreSame(previous, viewModel.Items.Single());
+        Assert.IsFalse(viewModel.IsChecking);
+        StringAssert.Contains(viewModel.StatusText, "保留上一次结果");
+    }
+
+    private void CreateJmLibrarySample(string id)
+    {
+        var chapter = Path.Combine(_storageRoot, id, "1");
+        Directory.CreateDirectory(chapter);
+        File.WriteAllBytes(Path.Combine(chapter, "001.jpg"), [1]);
+    }
+
+    private static HttpResponseMessage BuildUpdateResponse(HttpRequestMessage request)
+    {
+        var id = request.RequestUri!.Query.Contains("id=456", StringComparison.Ordinal) ? "456" : "123";
+        return BuildEncryptedResponse(request, $$"""{"id":"{{id}}","name":"作品 {{id}}","series":[{"id":"2001","name":"第1话"},{"id":"2002","name":"第2话"}]}""");
     }
 
     [TestMethod]

@@ -14,13 +14,17 @@ namespace Comic.WinUI;
 public sealed partial class App : Application
 {
     private Window? _window;
+    private string? _launchArchive;
 
     public IServiceProvider Services { get; }
     public Window? MainWindow => _window;
     public string? DataRestoreStatus { get; }
 
-    public App()
+    public App() : this(null) { }
+
+    internal App(string? archive)
     {
+        _launchArchive = archive;
         UnhandledException += OnUnhandledException;
         DataRestoreStatus = DataMaintenanceService.ApplyPendingRestore(ApplicationSettingsService.ResolveSettingsDirectory());
         Services = ConfigureServices();
@@ -55,6 +59,7 @@ public sealed partial class App : Application
             provider.GetRequiredService<JmSiteOptions>(),
             provider.GetRequiredService<ILogger<JmComicService>>()));
         services.AddSingleton<LibraryStorageService>();
+        services.AddSingleton<LibraryCoverCache>();
         services.AddSingleton<DownloadSchedulerService>();
         services.AddSingleton<CbzExportService>();
         services.AddSingleton<ArchiveReaderService>();
@@ -66,11 +71,13 @@ public sealed partial class App : Application
         services.AddSingleton<IJmCredentialStore, WindowsJmCredentialStore>();
         services.AddSingleton<ReadingProgressService>();
         services.AddSingleton<RecentArchiveService>();
+        services.AddSingleton<QuickLibrarySearch>();
         services.AddSingleton<ReadingBookmarkService>();
         services.AddSingleton<LibraryOrganizationService>();
         services.AddSingleton<ReaderPreferenceService>();
         services.AddSingleton<AppUpdateService>();
         services.AddSingleton<DataMaintenanceService>();
+        services.AddSingleton<DiagnosticArchiveService>();
         services.AddSingleton<ShellViewModel>();
         services.AddTransient<DownloadPageViewModel>();
         services.AddTransient<LibraryPageViewModel>();
@@ -86,13 +93,23 @@ public sealed partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        _window = new MainWindow();
+        _window = new MainWindow(_launchArchive);
+        _launchArchive = null;
         _window.Closed += OnWindowClosed;
         _window.Activate();
     }
 
+    internal void HandleRedirectedLaunch(string? archive)
+    {
+        if (_window is MainWindow window)
+            window.HandleRedirectedLaunch(archive);
+        else if (archive is not null)
+            _launchArchive = archive;
+    }
+
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        _window = null;
         if (Services is IDisposable disposable)
         {
             disposable.Dispose();

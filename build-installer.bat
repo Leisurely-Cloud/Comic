@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 where dotnet >nul 2>nul
 if errorlevel 1 (
-    echo .NET 9 SDK was not found.
+    echo .NET 10 SDK was not found.
     exit /b 1
 )
 

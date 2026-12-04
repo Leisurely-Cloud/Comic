@@ -14,6 +14,7 @@ namespace Comic.WinUI.ViewModels;
 public partial class UpdateCenterPageViewModel : ObservableObject
 {
     private readonly BackendClient _backendClient;
+    private int _checkRun;
 
     public ObservableCollection<UpdateCenterItemViewModel> Items { get; } = [];
 
@@ -24,6 +25,20 @@ public partial class UpdateCenterPageViewModel : ObservableObject
     [ObservableProperty] public partial string ErrorMessage { get; set; } = string.Empty;
     [ObservableProperty] public partial int CheckedCount { get; set; }
     [ObservableProperty] public partial int FailedCount { get; set; }
+    [ObservableProperty] public partial int CheckScopeIndex { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CheckProgressText))]
+    public partial int ProcessedCount { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFindingBooks))]
+    [NotifyPropertyChangedFor(nameof(CheckProgressText))]
+    public partial int CheckTotal { get; set; }
+    [ObservableProperty] public partial string EmptyResultText { get; set; } = string.Empty;
+
+    public bool CanCheckUpdates => !IsChecking && !IsDownloading;
+    public bool IsFindingBooks => CheckTotal == 0;
+    public string CheckProgressText => IsFindingBooks ? "正在查找可检查的作品…" : $"已检查 {ProcessedCount} / {CheckTotal} 部";
+    public string ManageFollowsText => $"管理关注（{_backendClient.LibraryFollows.Count}）";
 
     public bool HasItems => Items.Count > 0;
     public bool HasError => !string.IsNullOrWhiteSpace(ErrorMessage);
@@ -49,10 +64,46 @@ public partial class UpdateCenterPageViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(ShowInitialState));
         OnPropertyChanged(nameof(ShowEmptyState));
+        OnPropertyChanged(nameof(CanCheckUpdates));
+        CheckUpdatesCommand.NotifyCanExecuteChanged();
         NotifySelectionChanged();
     }
 
-    partial void OnIsDownloadingChanged(bool value) => NotifySelectionChanged();
+    partial void OnIsDownloadingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanCheckUpdates));
+        CheckUpdatesCommand.NotifyCanExecuteChanged();
+        NotifySelectionChanged();
+    }
+
+    partial void OnCheckScopeIndexChanged(int value)
+    {
+        HasChecked = false;
+        ErrorMessage = string.Empty;
+        StatusText = value == 1 ? "点击“检查更新”检查关注的本地漫画。" : "点击“检查更新”扫描本地书库。";
+        Items.Clear();
+    }
+
+    internal IReadOnlyList<FollowedManga> GetFollowedManga() => _backendClient.LibraryFollows.GetFollows();
+
+    internal void RefreshFollowList()
+    {
+        OnPropertyChanged(nameof(ManageFollowsText));
+        if (CheckScopeIndex != 1 || Items.Count == 0 || IsChecking) return;
+        var followed = _backendClient.LibraryFollows.GetFollowedIds();
+        var removed = Items.Where(item => LibraryFollowService.GetMangaId(item.MangaUrl) is not { } id
+            || !followed.Contains(id)).ToArray();
+        if (removed.Length == 0) return;
+        foreach (var item in removed) Items.Remove(item);
+        StatusText = "关注已更新，可重新检查关注的漫画。";
+        if (!HasItems) HasChecked = false;
+    }
+
+    internal void RemoveFollow(FollowedManga manga)
+    {
+        _backendClient.LibraryFollows.SetFollowing(manga.MangaId, manga.Title, following: false);
+        RefreshFollowList();
+    }
     partial void OnHasCheckedChanged(bool value)
     {
         OnPropertyChanged(nameof(ShowInitialState));
@@ -60,51 +111,91 @@ public partial class UpdateCenterPageViewModel : ObservableObject
     }
     partial void OnErrorMessageChanged(string value) => OnPropertyChanged(nameof(HasError));
 
-    [RelayCommand]
+    [RelayCommand(IncludeCancelCommand = true, CanExecute = nameof(CanCheckUpdates))]
     public async Task CheckUpdatesAsync(CancellationToken cancellationToken = default)
     {
-        if (IsChecking) return;
+        if (!CanCheckUpdates) return;
+        var run = ++_checkRun;
+        var onlyFollowed = CheckScopeIndex == 1;
+        CheckTotal = 0;
+        ProcessedCount = 0;
         IsChecking = true;
-        HasChecked = false;
         ErrorMessage = string.Empty;
-        StatusText = "正在检查本地书库，请稍候...";
-        Items.Clear();
+        StatusText = onlyFollowed ? "正在检查关注的本地漫画…" : "正在检查本地书库…";
+        var progress = new Progress<LibraryUpdateCheckProgress>(value =>
+        {
+            if (!IsChecking || run != _checkRun) return;
+            CheckTotal = value.Total;
+            ProcessedCount = Math.Max(ProcessedCount, value.Checked);
+        });
         try
         {
-            var response = await _backendClient.CheckLibraryUpdatesAsync(cancellationToken);
+            var response = await _backendClient.CheckLibraryUpdatesAsync(onlyFollowed, progress, cancellationToken);
             CheckedCount = response.CheckedCount;
             FailedCount = response.FailedCount;
-            foreach (var update in response.Items.Where(item => item.HasUpdate)
-                         .OrderByDescending(item => item.MissingChapters.Count)
-                         .ThenBy(item => item.Title, StringComparer.CurrentCulture))
-            {
-                Items.Add(new UpdateCenterItemViewModel(
-                    update,
-                    QueueDownloadAndOpenDownloadsAsync,
-                    item => OpenMangaRequested?.Invoke(this, item.MangaUrl),
-                    NotifySelectionChanged));
-            }
+            var failedRoots = response.Items.Where(item => item.CheckFailed).Select(item => item.RootDir)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var retained = Items.Where(item => failedRoots.Contains(item.RootDir)).ToArray();
+            foreach (var item in retained)
+                if (!item.IsQueued) item.StatusText = "本次检查失败，显示上一次结果。";
+            var updates = response.Items.Where(item => item.HasUpdate).Select(update => new UpdateCenterItemViewModel(
+                update,
+                QueueDownloadAndOpenDownloadsAsync,
+                item => OpenMangaRequested?.Invoke(this, item.MangaUrl),
+                NotifySelectionChanged));
+            var ordered = updates.Concat(retained).OrderByDescending(item => item.MissingCount)
+                .ThenBy(item => item.Title, StringComparer.CurrentCulture).ToArray();
+            Items.Clear();
+            foreach (var item in ordered) Items.Add(item);
 
-            var failureText = FailedCount > 0 ? $"，另有 {FailedCount} 部检查失败" : string.Empty;
-            StatusText = Items.Count > 0
-                ? $"已检查 {CheckedCount} 部，发现 {Items.Count} 部有更新{failureText}。"
-                : $"已检查 {CheckedCount} 部，当前没有新章节{failureText}。";
+            UpdateCheckSummary(response, onlyFollowed, retained.Length);
             HasChecked = true;
         }
         catch (OperationCanceledException)
         {
-            StatusText = "检查已取消。";
+            StatusText = HasChecked ? "检查已取消，保留上一次结果。" : "检查已取消。";
         }
         catch (Exception ex)
         {
             ErrorMessage = $"检查更新失败：{ex.Message}";
-            StatusText = "检查未完成。";
-            HasChecked = true;
+            StatusText = HasChecked ? "检查未完成，保留上一次结果。" : "检查未完成。";
         }
         finally
         {
             IsChecking = false;
+            RefreshFollowList();
         }
+    }
+
+    private void UpdateCheckSummary(LibraryCheckUpdatesResponse response, bool onlyFollowed, int retainedCount)
+    {
+        if (CheckedCount == 0)
+        {
+            EmptyResultText = onlyFollowed
+                ? _backendClient.LibraryFollows.Count == 0 ? "还没有关注的作品" : "当前书库没有可检查的关注作品"
+                : "当前书库没有可检查的作品";
+            StatusText = EmptyResultText + "。";
+            return;
+        }
+
+        var failed = response.Items.Where(item => item.CheckFailed).ToArray();
+        if (failed.Length > 0)
+        {
+            var titles = string.Join("、", failed.Take(3).Select(item => item.Title));
+            var more = failed.Length > 3 ? $"等 {FailedCount} 部" : string.Empty;
+            ErrorMessage = $"检查失败：{titles}{more}。可稍后重新检查。";
+        }
+
+        EmptyResultText = FailedCount switch
+        {
+            0 => "当前没有需要补下载的新章节",
+            _ when FailedCount == CheckedCount => "这次检查没有取得作品资料",
+            _ => "检查成功的作品暂无新章节",
+        };
+        var failureText = FailedCount > 0 ? $"，{FailedCount} 部检查失败" : string.Empty;
+        var retainedText = retainedCount > 0 ? $"，保留 {retainedCount} 部的上次结果" : string.Empty;
+        var updatedCount = response.Items.Count(item => item.HasUpdate);
+        StatusText = $"已检查 {CheckedCount} 部，发现 {updatedCount} 部有更新{failureText}{retainedText}。";
     }
 
     [RelayCommand]
@@ -206,6 +297,7 @@ public partial class UpdateCenterItemViewModel : ObservableObject
     private readonly Action _selectionChanged;
 
     public string Title => _item.Title;
+    internal string RootDir => _item.RootDir;
     public string MangaUrl => _item.MangaUrl;
     public string CoverUrl => _item.CoverUrl;
     public string AuthorText => string.IsNullOrWhiteSpace(_item.Author) ? "作者：未知" : $"作者：{_item.Author}";

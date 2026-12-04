@@ -10,7 +10,23 @@ namespace Comic.WinUI.ViewModels;
 
 public partial class LibraryPageViewModel
 {
-    private bool _suppressReadingFilterSearch;
+    private bool _suppressFilterSearch;
+
+    [ObservableProperty]
+    public partial int SmartShelfIndex { get; set; }
+
+    partial void OnSmartShelfIndexChanged(int value)
+    {
+        if (_suppressFilterSearch) return;
+        if (value > (int)LibrarySmartShelf.All)
+        {
+            _suppressFilterSearch = true;
+            ReadingFilterIndex = 0;
+            CompletionFilterIndex = 0;
+            _suppressFilterSearch = false;
+        }
+        _ = SearchAsync();
+    }
 
     [ObservableProperty]
     public partial int ReadingFilterIndex { get; set; }
@@ -49,15 +65,16 @@ public partial class LibraryPageViewModel
 
     partial void OnReadingFilterIndexChanged(int value)
     {
-        if (!_suppressReadingFilterSearch) _ = SearchAsync();
+        if (!_suppressFilterSearch) _ = SearchAsync();
     }
 
     [RelayCommand]
     private Task ShowReadingAsync(CancellationToken cancellationToken = default)
     {
-        _suppressReadingFilterSearch = true;
+        _suppressFilterSearch = true;
+        SmartShelfIndex = (int)LibrarySmartShelf.All;
         ReadingFilterIndex = 2;
-        _suppressReadingFilterSearch = false;
+        _suppressFilterSearch = false;
         return SearchAsync(cancellationToken);
     }
 

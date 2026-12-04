@@ -10,7 +10,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $projectPath = Join-Path $repoRoot "app\frontend-winui\src\Comic.WinUI\Comic.WinUI.csproj"
 $publishRoot = Join-Path $repoRoot "publish"
 $frontendOutput = Join-Path $publishRoot "frontend"
-$binRoot = Join-Path $repoRoot "app\frontend-winui\src\Comic.WinUI\bin\$Configuration\net9.0-windows10.0.26100.0\$Runtime"
+$binRoot = Join-Path $repoRoot "app\frontend-winui\src\Comic.WinUI\bin\$Configuration\net10.0-windows10.0.26100.0\$Runtime"
 
 if (Test-Path -LiteralPath $publishRoot) {
     Remove-Item -LiteralPath $publishRoot -Recurse -Force
@@ -57,4 +57,4 @@ if ($unexpectedRuntimeFiles.Count -gt 0) {
 $sizeBytes = (Get-ChildItem -LiteralPath $frontendOutput -File -Recurse | Measure-Object -Property Length -Sum).Sum
 $sizeMiB = [Math]::Round($sizeBytes / 1MB, 2)
 Write-Host "Published framework-dependent C# app to $frontendOutput ($sizeMiB MiB)"
-Write-Host "Target machine requirements: .NET 9 x64 Runtime and Windows App Runtime 1.8 x64"
+Write-Host "Target machine requirements: .NET 10 x64 Runtime and Windows App Runtime 2.7.0 x64"

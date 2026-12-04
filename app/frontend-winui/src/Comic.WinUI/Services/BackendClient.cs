@@ -12,7 +12,7 @@ namespace Comic.WinUI.Services;
 /// 站点协议(<see cref="JmComicService"/>)、下载调度(<see cref="DownloadSchedulerService"/>)、
 /// 书库(<see cref="LibraryStorageService"/>)、CBZ 导出(<see cref="CbzExportService"/>)与阅读(<see cref="ReaderService"/>)。
 /// </summary>
-public sealed class BackendClient
+public sealed partial class BackendClient
 {
     private readonly JmComicService _jmComic;
     private readonly DownloadSchedulerService _downloads;
@@ -22,9 +22,11 @@ public sealed class BackendClient
     private readonly ApplicationSettingsService _applicationSettings;
     private readonly ReadingProgressService? _readingProgress;
     public LibraryOrganizationService LibraryOrganization { get; }
+    internal LibraryFollowService LibraryFollows { get; }
     private readonly IJmCredentialStore _jmCredentials;
     private readonly SemaphoreSlim _restoreLoginGate = new(1, 1);
     private int _loginGeneration;
+    private readonly object _libraryUpdateGate = new();
     private HashSet<string> _libraryUpdates = new(StringComparer.OrdinalIgnoreCase);
 
     public BackendClient(
@@ -39,6 +41,7 @@ public sealed class BackendClient
         LibraryOrganizationService? organization = null)
     {
         LibraryOrganization = organization ?? new LibraryOrganizationService(applicationSettings);
+        LibraryFollows = new LibraryFollowService(applicationSettings.SettingsDirectory);
         _jmComic = jmComic;
         _downloads = downloads;
         _library = library;
@@ -145,6 +148,10 @@ public sealed class BackendClient
     public Task<DownloadActionResponse> PauseDownloadAsync(string taskId, CancellationToken cancellationToken = default) =>
         InvokeAsync(() => _downloads.PauseDownloadAsync(taskId, cancellationToken), "download_pause_failed");
 
+    internal Task<DownloadActionResponse> SetDownloadPriorityAsync(string taskId, bool prioritized,
+        CancellationToken cancellationToken = default) =>
+        InvokeAsync(() => _downloads.SetDownloadPriorityAsync(taskId, prioritized, cancellationToken), "download_priority_failed");
+
     public Task<DownloadActionResponse> ResumeDownloadAsync(string taskId, CancellationToken cancellationToken = default) =>
         InvokeAsync(() => _downloads.ResumeDownloadAsync(taskId, cancellationToken), "download_resume_failed");
 
@@ -169,7 +176,8 @@ public sealed class BackendClient
         CancellationToken cancellationToken = default,
         string shelfId = "",
         string tag = "",
-        ReadingStatus? readingStatus = null) =>
+        ReadingStatus? readingStatus = null,
+        LibrarySmartShelf smartShelf = LibrarySmartShelf.All) =>
         InvokeAsync(() => Task.Run(() =>
         {
             // 书库枚举要逐部漫画遍历章节目录并读取元数据,是重量级同步 IO。
@@ -177,16 +185,29 @@ public sealed class BackendClient
             // 调用方在 UI 线程 await,续体仍会回到 UI 线程,集合更新的线程性不变。
             cancellationToken.ThrowIfCancellationRequested();
             var organizationFilter = LibraryOrganization.CreateFilter(shelfId, tag);
+            var knownUpdates = Volatile.Read(ref _libraryUpdates);
+            var search = keyword.Trim();
+            var idSearch = search.StartsWith("JM", StringComparison.OrdinalIgnoreCase) ? search[2..].Trim() : search;
+            var hasNumericIdSearch = idSearch.Length > 0 && idSearch.All(char.IsAsciiDigit);
+            var today = DateTime.Today;
+            var weekStart = today.AddDays(-(((int)today.DayOfWeek + 6) % 7));
             var entries = _library.EnumerateLibraryEntries(cancellationToken)
-                .Where(entry => (string.IsNullOrWhiteSpace(keyword) ||
-                    entry.Title.Contains(keyword.Trim(), StringComparison.OrdinalIgnoreCase) ||
-                    entry.Author.Contains(keyword.Trim(), StringComparison.OrdinalIgnoreCase) ||
-                    entry.MangaId.Contains(keyword.Trim(), StringComparison.OrdinalIgnoreCase)) &&
+                .Where(entry => (search.Length == 0 ||
+                    entry.Title.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                    entry.Author.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                    hasNumericIdSearch && entry.MangaId.Contains(idSearch, StringComparison.OrdinalIgnoreCase)) &&
                     (completion == LibraryCompletionFilter.All || completion == LibraryCompletionFilter.Completed && entry.Completed || completion == LibraryCompletionFilter.Incomplete && !entry.Completed) &&
                     (!favoritesOnly || entry.IsFavorite) &&
-                    (!updatesOnly || _libraryUpdates.Contains(entry.RootDirectory)) &&
-                    organizationFilter(entry.RootDirectory))
-                .Select(entry => ToLibraryItem(entry))
+                    (!updatesOnly || knownUpdates.Contains(entry.RootDirectory)) &&
+                    organizationFilter(entry.RootDirectory) &&
+                    (smartShelf != LibrarySmartShelf.AddedThisWeek || entry.AddedAt.Date >= weekStart && entry.AddedAt.Date <= today))
+                .Select(ToLibraryItem)
+                .Where(entry => smartShelf switch
+                {
+                    LibrarySmartShelf.DownloadedToRead => entry.Completed && entry.ReadingStatus == ReadingStatus.ToRead,
+                    LibrarySmartShelf.ReadingIncomplete => !entry.Completed && entry.ReadingStatus == ReadingStatus.Reading,
+                    _ => true,
+                })
                 .ToList();
             var toReadCount = entries.Count(entry => entry.ReadingStatus == ReadingStatus.ToRead);
             var readingCount = entries.Count(entry => entry.ReadingStatus == ReadingStatus.Reading);
@@ -195,7 +216,8 @@ public sealed class BackendClient
                 .OrderByDescending(entry => entry.LastReadAt)
                 .ThenByDescending(entry => entry.SavedAt).FirstOrDefault();
             entries = entries.Where(entry => readingStatus is null || entry.ReadingStatus == readingStatus)
-                .OrderByDescending(entry => sort == LibrarySort.RecentRead ? entry.LastReadAt : null)
+                .OrderByDescending(entry => hasNumericIdSearch && entry.MangaId == idSearch)
+                .ThenByDescending(entry => sort == LibrarySort.RecentRead ? entry.LastReadAt : null)
                 .ThenByDescending(entry => sort == LibrarySort.ChapterCount ? entry.DownloadedChapterCount : 0)
                 .ThenByDescending(entry => entry.IsFavorite)
                 .ThenByDescending(entry => entry.SavedAt).ToList();
@@ -220,8 +242,11 @@ public sealed class BackendClient
                 SiteName = entry.SiteName,
                 Author = entry.Author,
                 RootDir = entry.RootDirectory,
+                ExternalRoot = entry.ExternalRoot,
                 MangaUrl = entry.MangaUrl,
                 CoverUrl = entry.CoverUrl,
+                LocalCoverPath = entry.LocalCoverPath,
+                CoverRevision = entry.CoverRevision,
                 DownloadedChapterCount = entry.DownloadedChapterCount,
                 LastDownloadedChapterTitle = entry.LastDownloadedChapterTitle,
                 IsFavorite = entry.IsFavorite,
@@ -234,6 +259,18 @@ public sealed class BackendClient
                 ReadingStatus = _readingProgress?.GetReadingStatus(entry.RootDirectory) ?? ReadingStatus.ToRead,
             };
         }, cancellationToken), "library_failed");
+
+    internal Task<string> ResolveReadableLibraryDirectoryAsync(string path) =>
+        Task.Run(() => _library.ResolveReadableLibraryRoot(path));
+
+    internal Task<IReadOnlyList<ExternalLibraryFolder>> GetExternalFoldersAsync() =>
+        Task.Run(_library.GetExternalFolders);
+
+    internal Task MountExternalFolderAsync(string path) =>
+        Task.Run(() => _library.MountExternalFolder(path));
+
+    internal Task UnmountExternalFolderAsync(string path) =>
+        Task.Run(() => _library.UnmountExternalFolder(path));
 
     public Task<bool> ToggleFavoriteAsync(string rootDir, CancellationToken cancellationToken = default) =>
         InvokeAsync(() =>
@@ -304,15 +341,62 @@ public sealed class BackendClient
             return await _library.GetSettingsAsync(cancellationToken);
         }, "settings_update_failed");
 
-    public Task<LibraryCheckUpdatesResponse> CheckLibraryUpdatesAsync(CancellationToken cancellationToken = default) =>
-        // 冷索引和章节核对都可能扫描大量文件，整个检查流程在后台执行。
-        Task.Run(() => CheckLibraryUpdatesCoreAsync(cancellationToken), cancellationToken);
-
-    private async Task<LibraryCheckUpdatesResponse> CheckLibraryUpdatesCoreAsync(CancellationToken cancellationToken)
+    internal void ApplyQuickSetup(string requestedRoot, int maxTasks, bool notifyDownloads)
     {
+        if (string.IsNullOrWhiteSpace(requestedRoot)) throw new ArgumentException("下载目录不能为空。");
+        var previousRoot = _library.StorageRoot;
+        var previousMaxTasks = _applicationSettings.MaxConcurrentDownloadTasks;
+        var previousNotification = _applicationSettings.NotifyDownloadBatches;
+        var target = Path.GetFullPath(Environment.ExpandEnvironmentVariables(requestedRoot.Trim()));
+        if (Directory.Exists(target)) target = LibraryStorageService.ResolveExistingDirectoryPath(target);
+        if (LibraryStorageService.SamePath(previousRoot, target))
+        {
+            _applicationSettings.SaveQuickSetup(previousRoot, maxTasks, notifyDownloads);
+        }
+        else
+        {
+            _downloads.RunWithIdleLibrary(() =>
+            {
+                if (_downloads.HasActiveTasks())
+                    throw new InvalidOperationException("存在未结束的下载任务，请停止或等待任务完成后再更改目录。");
+
+                var resolvedRoot = _library.SwitchStorageRoot(target);
+                try
+                {
+                    _downloads.PrepareStorageStateDirectory();
+                    _applicationSettings.SaveQuickSetup(resolvedRoot, maxTasks, notifyDownloads);
+                }
+                catch
+                {
+                    _library.SwitchStorageRoot(previousRoot);
+                    throw;
+                }
+                _downloads.ReloadHistoryForStorageChange();
+                return true;
+            });
+        }
+        _applicationSettings.NotifyQuickSetupChanges(previousMaxTasks, previousNotification);
+    }
+
+    public Task<LibraryCheckUpdatesResponse> CheckLibraryUpdatesAsync(CancellationToken cancellationToken = default) =>
+        CheckLibraryUpdatesAsync(onlyFollowed: false, progress: null, cancellationToken);
+
+    internal Task<LibraryCheckUpdatesResponse> CheckLibraryUpdatesAsync(
+        bool onlyFollowed, IProgress<LibraryUpdateCheckProgress>? progress, CancellationToken cancellationToken = default) =>
+        // 冷索引和章节核对都可能扫描大量文件，整个检查流程在后台执行。
+        Task.Run(() => CheckLibraryUpdatesCoreAsync(onlyFollowed, progress, cancellationToken), cancellationToken);
+
+    private async Task<LibraryCheckUpdatesResponse> CheckLibraryUpdatesCoreAsync(
+        bool onlyFollowed, IProgress<LibraryUpdateCheckProgress>? progress, CancellationToken cancellationToken)
+    {
+        var followed = onlyFollowed ? LibraryFollows.GetFollowedIds() : null;
+        if (followed?.Count == 0) return new();
         var entries = _library.EnumerateLibraryEntries(cancellationToken)
-            .Where(entry => !string.IsNullOrWhiteSpace(entry.MangaUrl))
+            .Where(entry => entry.ExternalRoot.Length == 0 && !string.IsNullOrWhiteSpace(entry.MangaUrl)
+                && (followed is null || LibraryFollowService.GetMangaId(entry.MangaUrl) is { } id && followed.Contains(id)))
             .ToList();
+        progress?.Report(new(0, entries.Count));
+        var checkedCount = 0;
         using var concurrencyGate = new SemaphoreSlim(3, 3);
         var checks = entries.Select(async entry =>
         {
@@ -320,6 +404,7 @@ public sealed class BackendClient
             try
             {
                 var detail = await _jmComic.ResolveAsync(entry.MangaUrl, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 var localOrders = _library.EnumerateChapterContents(entry.RootDirectory)
                     .Select(chapter => LibraryStorageService.ChapterOrder(chapter.Directory.Name))
                     .Where(order => order != int.MaxValue)
@@ -349,7 +434,7 @@ public sealed class BackendClient
                     HasUpdate = missingChapters.Count > 0,
                 };
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
@@ -370,13 +455,24 @@ public sealed class BackendClient
             finally
             {
                 concurrencyGate.Release();
+                if (!cancellationToken.IsCancellationRequested)
+                    progress?.Report(new(Interlocked.Increment(ref checkedCount), entries.Count));
             }
         }).ToArray();
 
         var results = await Task.WhenAll(checks);
-        _libraryUpdates = results.Where(item => item.HasUpdate)
-            .Select(item => item.RootDir)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        lock (_libraryUpdateGate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var knownUpdates = new HashSet<string>(_libraryUpdates, StringComparer.OrdinalIgnoreCase);
+            if (!onlyFollowed) knownUpdates.IntersectWith(results.Select(item => item.RootDir));
+            foreach (var item in results.Where(item => !item.CheckFailed))
+            {
+                if (item.HasUpdate) knownUpdates.Add(item.RootDir);
+                else knownUpdates.Remove(item.RootDir);
+            }
+            Volatile.Write(ref _libraryUpdates, knownUpdates);
+        }
         return new LibraryCheckUpdatesResponse
         {
             Items = results.ToList(),
@@ -387,6 +483,10 @@ public sealed class BackendClient
 
     public Task<ExportCbzResponse> ExportCbzAsync(string rootDir, CancellationToken cancellationToken = default) =>
         InvokeAsync(() => _export.ExportCbzAsync(rootDir, cancellationToken), "export_failed");
+
+    internal Task<ExportCbzResponse> ExportBatchCbzAsync(
+        IReadOnlyList<string> roots, string destination, CancellationToken cancellationToken = default) =>
+        InvokeAsync(() => _export.ExportBatchCbzAsync(roots, destination, cancellationToken), "export_batch_failed");
 
     public Task<ExportCbzProgress> GetExportProgressAsync(string taskId, CancellationToken cancellationToken = default) =>
         InvokeAsync(() => _export.GetExportProgressAsync(taskId, cancellationToken), "export_not_found");

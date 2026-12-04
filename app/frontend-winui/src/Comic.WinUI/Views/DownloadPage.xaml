@@ -53,15 +53,9 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <Grid ColumnSpacing="10">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <controls:SearchBarControl x:Name="SearchBarControl1"
-                                               ViewModel="{x:Bind ViewModel, Mode=OneWay}" />
-                    <Button Grid.Column="1" Content="批量导入" Click="OnBatchImportClick" VerticalAlignment="Center" />
-                </Grid>
+                <controls:SearchBarControl x:Name="SearchBarControl1"
+                                           ViewModel="{x:Bind ViewModel, Mode=OneWay}"
+                                           BatchImportRequested="OnBatchImportClick" />
 
                 <Grid Grid.Row="1" ColumnSpacing="14">
                     <Grid.ColumnDefinitions>

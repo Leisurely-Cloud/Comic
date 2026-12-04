@@ -46,6 +46,158 @@ public sealed class DownloadPageViewModelTests
     }
 
     [TestMethod]
+    public void NotificationBatch_RestrictsVisibleTasksAndSelectionUntilCleared()
+    {
+        using var vm = CreateViewModel();
+        var running = DownloadTaskItemViewModel.FromDto(new DownloadTaskDto { Id = "other", Status = "running" });
+        var failed = DownloadTaskItemViewModel.FromDto(new DownloadTaskDto { Id = "a", Status = "failed" });
+        var partial = DownloadTaskItemViewModel.FromDto(new DownloadTaskDto { Id = "b", Status = "partial" });
+        vm.Tasks.Add(running);
+        vm.Tasks.Add(partial);
+        vm.Tasks.Add(failed);
+        vm.CurrentTask = running;
+
+        vm.SetNotificationBatch(["a", "b", "missing"]);
+        CollectionAssert.AreEqual(new[] { partial, failed }, vm.VisibleTasks.ToArray());
+        Assert.AreSame(failed, vm.CurrentTask);
+
+        vm.ToggleBatchMode();
+        vm.SelectAllTasks();
+        Assert.IsFalse(running.IsSelected);
+        Assert.IsTrue(partial.IsSelected);
+        Assert.IsTrue(failed.IsSelected);
+
+        vm.Tasks.Move(2, 0);
+        CollectionAssert.AreEqual(new[] { failed, partial }, vm.VisibleTasks.ToArray());
+        vm.Tasks.Remove(failed);
+        Assert.AreSame(partial, vm.CurrentTask);
+        vm.Tasks.Remove(partial);
+        Assert.IsNull(vm.CurrentTask);
+        Assert.AreEqual(0, vm.VisibleTasks.Count);
+
+        vm.SetNotificationBatch(null);
+        Assert.AreSame(running, vm.VisibleTasks.Single());
+        Assert.AreSame(running, vm.CurrentTask);
+        Assert.IsFalse(vm.IsBatchMode);
+    }
+
+    [TestMethod]
+    public void TaskFilters_CombineTitleOrJmIdWithStateAndNotificationScope()
+    {
+        using var vm = CreateViewModel();
+        var failedDto = CreateFailedTask("failed");
+        failedDto.Url = "https://18comic.vip/album/123456";
+        failedDto.MangaTitle = "海岸笔记";
+        var waitingDto = CreateFailedTask("waiting");
+        waitingDto.Url = "https://18comic.vip/album/123999";
+        waitingDto.MangaTitle = "海岸续篇";
+        waitingDto.Status = "scheduled";
+        var partialDto = CreateFailedTask("partial");
+        partialDto.Url = "https://18comic.vip/album/456789";
+        partialDto.MangaTitle = "山间图册";
+        partialDto.Status = "partial";
+        var failed = DownloadTaskItemViewModel.FromDto(failedDto);
+        var waiting = DownloadTaskItemViewModel.FromDto(waitingDto);
+        var partial = DownloadTaskItemViewModel.FromDto(partialDto);
+        vm.Tasks.Add(failed);
+        vm.Tasks.Add(waiting);
+        vm.Tasks.Add(partial);
+
+        vm.ToggleBatchMode();
+        vm.SelectAllTasks();
+        waiting.Chapters[0].IsSelected = true;
+        vm.TaskSearchText = "海岸";
+        vm.TaskStatusFilterIndex = 2;
+        Assert.AreSame(failed, vm.VisibleTasks.Single());
+        Assert.AreSame(failed, vm.CurrentTask);
+        Assert.IsTrue(failed.IsSelected);
+        Assert.IsFalse(waiting.IsSelected);
+        Assert.IsFalse(waiting.Chapters[0].IsSelected);
+        Assert.IsFalse(partial.IsSelected);
+
+        vm.TaskSearchText = " jm 456789 ";
+        Assert.AreSame(partial, vm.VisibleTasks.Single());
+        Assert.IsFalse(failed.IsSelected);
+
+        vm.SetNotificationBatch(["failed", "waiting"]);
+        vm.TaskStatusFilterIndex = 1;
+        Assert.AreSame(waiting, vm.VisibleTasks.Single());
+        Assert.IsFalse(vm.CanRetryVisibleFailedTasks);
+        vm.ClearTaskFiltersCommand.Execute(null);
+        CollectionAssert.AreEqual(new[] { failed, waiting }, vm.VisibleTasks.ToArray());
+        Assert.IsTrue(vm.IsShowingNotificationBatch);
+        vm.SetNotificationBatch(null);
+        Assert.AreEqual(3, vm.VisibleTasks.Count);
+    }
+
+    [TestMethod]
+    public async Task TaskRefresh_KeepsMatchingSelectionAndReleasesItWhenStatusChanges()
+    {
+        var paused = CreateFailedTask("paused");
+        paused.Status = "paused";
+        WriteTaskQueue(paused);
+        using var vm = CreateViewModel();
+        await vm.InitializeAsync();
+        vm.TaskStatusFilterIndex = 3;
+        vm.ToggleBatchMode();
+        vm.SelectAllTasks();
+        var previous = vm.VisibleTasks.Single();
+        previous.Chapters[0].IsSelected = true;
+
+        await vm.RefreshTasksAsync();
+        Assert.AreSame(previous, vm.CurrentTask);
+        Assert.IsTrue(previous.IsSelected);
+        Assert.IsTrue(previous.Chapters[0].IsSelected);
+
+        await _scheduler.StopDownloadAsync(paused.Id);
+        await vm.RefreshTasksAsync();
+        Assert.AreEqual(0, vm.VisibleTasks.Count);
+        Assert.AreEqual("stopped", vm.Tasks.Single().Status);
+        Assert.IsFalse(previous.IsSelected);
+        Assert.IsFalse(previous.Chapters[0].IsSelected);
+        Assert.IsNull(vm.CurrentTask);
+    }
+
+    [TestMethod]
+    public async Task RetryVisibleFailedTasks_UsesBothSearchAndBatchScope()
+    {
+        _handler.Dispose();
+        _handler = FakeHttpMessageHandler.BlocksUntilCancelled();
+        var wanted = CreateFailedTask("wanted");
+        wanted.MangaTitle = "海蓝图册";
+        var otherBatch = CreateFailedTask("other-batch");
+        otherBatch.MangaTitle = "海蓝短篇";
+        var hidden = CreateFailedTask("hidden");
+        hidden.MangaTitle = "山间图册";
+        var paused = CreateFailedTask("paused");
+        paused.MangaTitle = "海蓝笔记";
+        paused.Status = "paused";
+        WriteTaskQueue(wanted, otherBatch, hidden, paused);
+        using var vm = CreateViewModel();
+        await vm.InitializeAsync();
+
+        vm.SetNotificationBatch([wanted.Id, hidden.Id, paused.Id]);
+        vm.TaskSearchText = "海蓝";
+        Assert.AreEqual(2, vm.VisibleTasks.Count);
+        Assert.IsTrue(vm.CanRetryVisibleFailedTasks);
+
+        await vm.RetryVisibleFailedTasksAsync();
+
+        StringAssert.Contains(vm.DownloadNotice, "已重试 1 个任务");
+        Assert.IsTrue((await _scheduler.GetDownloadAsync(wanted.Id)).Logs.Any(log => log.Message == "手动重试失败章节"));
+        Assert.AreEqual("failed", (await _scheduler.GetDownloadAsync(otherBatch.Id)).Status);
+        Assert.AreEqual("failed", (await _scheduler.GetDownloadAsync(hidden.Id)).Status);
+        Assert.AreEqual("paused", (await _scheduler.GetDownloadAsync(paused.Id)).Status);
+        Assert.IsTrue(vm.IsShowingNotificationBatch);
+        Assert.AreEqual("海蓝", vm.TaskSearchText);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await _scheduler.StopDownloadAsync(wanted.Id, timeout.Token);
+        while (!DownloadSchedulerService.IsTerminal((await _scheduler.GetDownloadAsync(wanted.Id, timeout.Token)).Status))
+            await Task.Delay(20, timeout.Token);
+    }
+
+    [TestMethod]
     public void PanelStates_AreMutuallyExclusiveInEveryCombination()
     {
         // 选章面板三层(空状态/内容/解析遮罩)叠在同一个 Grid 格子里靠 Visibility 互斥。

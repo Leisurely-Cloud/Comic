@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Text;
 using Comic.WinUI.Services.Native;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -59,6 +60,75 @@ public sealed class ArchiveReaderServiceTests
 
         Assert.AreEqual(7, result.Chapters.Sum(chapter => chapter.ImageCount));
         CollectionAssert.AreEqual(new[] { "/", "deep/chapter" }, result.Chapters.Select(chapter => chapter.DirName).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Open_UsesComicInfoLabelsWithoutChangingDirectoryKeys(bool multipleChapters)
+    {
+        var entries = new List<(string Name, byte[] Data)>
+        {
+            ("CoMiCiNfO.XML", Encoding.UTF8.GetBytes(
+                "<ComicInfo><Series> 山间   漫画 </Series><Title> 第二卷 &amp; 试读 </Title></ComicInfo>")),
+            ("001/1.png", [1]),
+        };
+        if (multipleChapters) entries.Add(("002/1.png", [2]));
+        var service = new ArchiveReaderService();
+
+        var path = CreateArchive("册号 047.cbz", entries.ToArray());
+        var result = await service.OpenAsync(path);
+
+        Assert.AreEqual("山间 漫画", result.MangaTitle);
+        Assert.AreEqual(multipleChapters ? 2 : 1, result.Chapters.Count);
+        Assert.AreEqual("001", result.Chapters[0].DirName);
+        Assert.AreEqual(multipleChapters ? "001" : "第二卷 & 试读", result.Chapters[0].Title);
+        var images = await service.GetChapterImagesAsync(path, "001");
+        CollectionAssert.AreEqual(new byte[] { 1 }, await service.GetImageBytesAsync(images.Images.Single()));
+    }
+
+    [TestMethod]
+    public async Task Open_UsesComicInfoTitleAsBookNameWhenThereIsNoSeries()
+    {
+        var path = CreateArchive("007.cbz", ("ComicInfo.xml", Encoding.UTF8.GetBytes(
+            "<ComicInfo><Title>山间故事</Title></ComicInfo>")), ("001/1.png", [1]));
+        var service = new ArchiveReaderService();
+
+        var result = await service.OpenAsync(path);
+
+        Assert.AreEqual("山间故事", result.MangaTitle);
+        Assert.AreEqual("001", result.Chapters.Single().Title);
+    }
+
+    [TestMethod]
+    [DataRow("missing")]
+    [DataRow("malformed")]
+    [DataRow("dtd")]
+    [DataRow("oversized")]
+    [DataRow("duplicate")]
+    public async Task Open_FallsBackAndReadsImagesWithUnusableComicInfo(string scenario)
+    {
+        var entries = new List<(string Name, byte[] Data)> { ("1.png", [42]) };
+        const string valid = "<ComicInfo><Title>不应显示</Title></ComicInfo>";
+        var xml = scenario switch
+        {
+            "missing" => null,
+            "malformed" => "<ComicInfo><Title>不完整",
+            "dtd" => "<!DOCTYPE ComicInfo [<!ENTITY title '不应显示'>]><ComicInfo><Title>&title;</Title></ComicInfo>",
+            "oversized" => valid + new string(' ', 256 * 1024),
+            _ => valid,
+        };
+        if (xml is not null) entries.Add(("ComicInfo.xml", Encoding.UTF8.GetBytes(xml)));
+        if (scenario == "duplicate") entries.Add(("comicinfo.XML", Encoding.UTF8.GetBytes(valid)));
+        var path = CreateArchive("本地书名.ZIP", entries.ToArray());
+        var service = new ArchiveReaderService();
+
+        var result = await service.OpenAsync(path);
+
+        Assert.AreEqual("本地书名", result.MangaTitle);
+        Assert.AreEqual("根目录", result.Chapters.Single().Title);
+        var images = await service.GetChapterImagesAsync(path, "/");
+        CollectionAssert.AreEqual(new byte[] { 42 }, await service.GetImageBytesAsync(images.Images.Single()));
     }
 
     [TestMethod]
