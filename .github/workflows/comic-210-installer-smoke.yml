@@ -1,0 +1,64 @@
+name: Comic 2.10.0 installer smoke test
+on:
+  push:
+    branches: [qa/comic-210-installer-smoke]
+permissions:
+  contents: read
+jobs:
+  install-and-launch:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Install and launch the published executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          function Invoke-Setup($path, $arguments) {
+            $p = Start-Process -FilePath $path -ArgumentList $arguments -PassThru
+            if (!$p.WaitForExit(120000)) {
+              Stop-Process -Id $p.Id -Force
+              throw "Installer timed out: $path"
+            }
+            if ($p.ExitCode -ne 0) { throw "Installer returned $($p.ExitCode): $path" }
+          }
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Expected a Windows x64 runner' }
+          $dir = Join-Path $env:ProgramFiles 'Comic Downloader'
+          $target = Join-Path $dir 'Comic.WinUI.exe'
+          if (Test-Path $target) { throw 'Comic already installed: not a fresh test' }
+          $dotnet = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
+          if (!(Test-Path $dotnet) -or !((& $dotnet --list-runtimes) -match '^Microsoft\.NETCore\.App 10\.')) {
+            $bootstrap = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
+            Invoke-WebRequest 'https://dot.net/v1/dotnet-install.ps1' -OutFile $bootstrap
+            & $bootstrap -Channel 10.0 -Runtime dotnet -Architecture x64 -InstallDir (Split-Path $dotnet)
+          }
+          if (!((& $dotnet --list-runtimes) -match '^Microsoft\.NETCore\.App 10\.')) { throw '.NET 10 x64 is unavailable' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'WindowsAppRuntimeInstall-x64.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.7/2.7.0/windowsappruntimeinstall-x64.exe' -OutFile $runtime
+          if ((Get-AuthenticodeSignature $runtime).Status -ne 'Valid') { throw 'Windows App Runtime signature did not validate' }
+          Invoke-Setup $runtime '--quiet'
+          $setup = Join-Path $env:RUNNER_TEMP 'ComicDownloader-2.10.0-Setup.exe'
+          Invoke-WebRequest 'https://github.com/Leisurely-Cloud/Comic/releases/download/v2.10.0/ComicDownloader-2.10.0-Setup.exe' -OutFile $setup
+          $sha = (Get-FileHash $setup -Algorithm SHA256).Hash
+          if ($sha -ne '75bdb3e94d687712200613cf75a78edee2ba15c3017558a4211dddadc52bfe76') { throw "Release checksum mismatch: $sha" }
+          $log = Join-Path $env:RUNNER_TEMP 'comic-installer.log'
+          try {
+            Invoke-Setup $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`""
+          } finally {
+            if (Test-Path $log) { Get-Content $log -Tail 28 }
+          }
+          if (!(Test-Path $target)) { throw 'Comic executable was not installed' }
+          $app = Start-Process -FilePath $target -WorkingDirectory $dir -PassThru
+          try {
+            $seenWindow = $false
+            for ($i = 0; $i -lt 20; $i++) {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) { throw "Comic exited on first launch: $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $seenWindow = $true }
+            }
+            if (!$seenWindow) { throw 'Comic process stayed alive, but no app window was detected' }
+            Write-Host 'PASS: Verified release checksum, installed the published setup, and observed a live app window.'
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
