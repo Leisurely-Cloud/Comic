@@ -23,7 +23,7 @@
     <Nullable>enable</Nullable>
     <LangVersion>preview</LangVersion>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
-    <Version>2.10.0</Version>
+    <Version>2.10.1</Version>
     <AssemblyTitle>漫画下载器</AssemblyTitle>
     <NoWarn>$(NoWarn);CS0649</NoWarn>
   </PropertyGroup>

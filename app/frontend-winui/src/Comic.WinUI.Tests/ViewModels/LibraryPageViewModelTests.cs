@@ -90,6 +90,24 @@ public sealed class LibraryPageViewModelTests
     }
 
     [TestMethod]
+    public async Task QuickSearch_ReconcilesCachedMatchesAfterFilesChange()
+    {
+        var lookup = new QuickLibrarySearch(_client, _recentArchives, _progress);
+        Assert.IsFalse((await lookup.FindAsync("漫画00", CancellationToken.None, snapshotOnly: true)).HasSnapshot);
+        Assert.AreEqual(1, (await lookup.FindAsync("漫画00", CancellationToken.None)).Total);
+        Directory.Delete(Path.Combine(_libraryRoot, "漫画00"), true);
+        var chapter = Path.Combine(_libraryRoot, "漫画00 新增", "001_第一章");
+        Directory.CreateDirectory(chapter);
+        File.WriteAllBytes(Path.Combine(chapter, "001.jpg"), [1]);
+
+        var cached = await lookup.FindAsync("漫画00", CancellationToken.None, snapshotOnly: true);
+        Assert.IsTrue(cached.HasSnapshot);
+        Assert.AreEqual("漫画00", cached.Items.Single().Title);
+        var refreshed = await lookup.FindAsync("漫画00", CancellationToken.None);
+        Assert.AreEqual("漫画00 新增", refreshed.Items.Single().Title);
+    }
+
+    [TestMethod]
     public async Task QuickSearch_PreservesExactJmPriorityAndPropagatesCancellation()
     {
         var local = Path.Combine(_libraryRoot, "漫画00");

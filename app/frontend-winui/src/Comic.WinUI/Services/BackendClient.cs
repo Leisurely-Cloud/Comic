@@ -177,7 +177,8 @@ public sealed partial class BackendClient
         string shelfId = "",
         string tag = "",
         ReadingStatus? readingStatus = null,
-        LibrarySmartShelf smartShelf = LibrarySmartShelf.All) =>
+        LibrarySmartShelf smartShelf = LibrarySmartShelf.All,
+        bool snapshotOnly = false, bool includeUnavailable = false) =>
         InvokeAsync(() => Task.Run(() =>
         {
             // 书库枚举要逐部漫画遍历章节目录并读取元数据,是重量级同步 IO。
@@ -191,8 +192,11 @@ public sealed partial class BackendClient
             var hasNumericIdSearch = idSearch.Length > 0 && idSearch.All(char.IsAsciiDigit);
             var today = DateTime.Today;
             var weekStart = today.AddDays(-(((int)today.DayOfWeek + 6) % 7));
-            var entries = _library.EnumerateLibraryEntries(cancellationToken)
-                .Where(entry => (search.Length == 0 ||
+            var source = snapshotOnly
+                ? _library.GetCachedLibraryEntries(cancellationToken)
+                : _library.EnumerateLibraryEntries(cancellationToken, includeUnavailable);
+            if (source is null) return new LibraryListResponse();
+            var entries = source.Where(entry => (search.Length == 0 ||
                     entry.Title.Contains(search, StringComparison.OrdinalIgnoreCase) ||
                     entry.Author.Contains(search, StringComparison.OrdinalIgnoreCase) ||
                     hasNumericIdSearch && entry.MangaId.Contains(idSearch, StringComparison.OrdinalIgnoreCase)) &&
@@ -212,7 +216,7 @@ public sealed partial class BackendClient
             var toReadCount = entries.Count(entry => entry.ReadingStatus == ReadingStatus.ToRead);
             var readingCount = entries.Count(entry => entry.ReadingStatus == ReadingStatus.Reading);
             var readCount = entries.Count(entry => entry.ReadingStatus == ReadingStatus.Read);
-            var latestReading = entries.Where(entry => entry.ReadingStatus == ReadingStatus.Reading)
+            var latestReading = entries.Where(entry => entry.IsAvailable && entry.ReadingStatus == ReadingStatus.Reading)
                 .OrderByDescending(entry => entry.LastReadAt)
                 .ThenByDescending(entry => entry.SavedAt).FirstOrDefault();
             entries = entries.Where(entry => readingStatus is null || entry.ReadingStatus == readingStatus)
@@ -234,6 +238,7 @@ public sealed partial class BackendClient
                 ReadingCount = readingCount,
                 ReadCount = readCount,
                 LatestReadingItem = latestReading,
+                IsFromSnapshot = snapshotOnly,
             };
 
             LibraryItemDto ToLibraryItem(LibraryEntry entry) => new()
@@ -244,8 +249,9 @@ public sealed partial class BackendClient
                 RootDir = entry.RootDirectory,
                 ExternalRoot = entry.ExternalRoot,
                 MangaUrl = entry.MangaUrl,
-                CoverUrl = entry.CoverUrl,
-                LocalCoverPath = entry.LocalCoverPath,
+                IsAvailable = entry.IsAvailable,
+                CoverUrl = entry.IsAvailable ? entry.CoverUrl : string.Empty,
+                LocalCoverPath = entry.IsAvailable ? entry.LocalCoverPath : string.Empty,
                 CoverRevision = entry.CoverRevision,
                 DownloadedChapterCount = entry.DownloadedChapterCount,
                 LastDownloadedChapterTitle = entry.LastDownloadedChapterTitle,

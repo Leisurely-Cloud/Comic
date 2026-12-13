@@ -87,7 +87,7 @@ public sealed partial class LibraryStorageService
         }
     }
 
-    private IEnumerable<LibraryEntry> EnumerateExternalEntries(CancellationToken cancellationToken)
+    private IEnumerable<LibraryEntry> EnumerateExternalEntries(HashSet<string> availableRoots, CancellationToken cancellationToken)
     {
         foreach (var root in _externalRoots)
         {
@@ -115,6 +115,7 @@ public sealed partial class LibraryStorageService
                 continue;
             }
 
+            availableRoots.Add(root);
             foreach (var entry in entries) yield return entry;
         }
     }

@@ -10,7 +10,7 @@ internal sealed class QuickLibrarySearch(
 {
     private const int ResultLimit = 20;
 
-    internal async Task<QuickLibraryMatches> FindAsync(string keyword, CancellationToken cancellationToken)
+    internal async Task<QuickLibraryMatches> FindAsync(string keyword, CancellationToken cancellationToken, bool snapshotOnly = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         keyword = keyword.Trim();
@@ -18,7 +18,8 @@ internal sealed class QuickLibrarySearch(
         try
         {
             library = await backend.GetLibraryAsync(keyword: keyword, pageSize: ResultLimit,
-                sort: LibrarySort.RecentRead, cancellationToken: cancellationToken);
+                sort: LibrarySort.RecentRead, cancellationToken: cancellationToken, snapshotOnly: snapshotOnly,
+                includeUnavailable: true);
         }
         catch (BackendApiException)
         {
@@ -35,12 +36,13 @@ internal sealed class QuickLibrarySearch(
         var exactJmSearch = id.Length > 0 && id.All(char.IsAsciiDigit);
         return new(items.OrderByDescending(item => exactJmSearch && item.MangaId == id)
             .ThenByDescending(item => item.LastReadAt).Take(ResultLimit).ToArray(),
-            (library?.Total ?? 0) + matchingArchives.Length, library is null);
+            (library?.Total ?? 0) + matchingArchives.Length, library is null, library?.IsFromSnapshot == true);
     }
 
     private QuickLibraryMatch ToMatch(LibraryItemDto item) => new(item.RootDir, item.Title, item.MangaId,
         item.ExternalRoot.Length > 0 ? "外部书库" : "书库",
-        FormatProgress(progress.Get(item.RootDir), LibraryStorageService.ChapterTitle), item.LastReadAt, IsArchive: false);
+        FormatProgress(progress.Get(item.RootDir), LibraryStorageService.ChapterTitle), item.LastReadAt,
+        IsArchive: false, IsAvailable: item.IsAvailable);
 
     private QuickLibraryMatch ToMatch(RecentArchiveEntry entry)
     {
@@ -57,10 +59,11 @@ internal sealed class QuickLibrarySearch(
 }
 
 internal sealed record QuickLibraryMatch(string Path, string Title, string MangaId, string Source,
-    string Progress, DateTimeOffset? LastReadAt, bool IsArchive)
+    string Progress, DateTimeOffset? LastReadAt, bool IsArchive, bool IsAvailable = true)
 {
-    public string Subtitle => string.Join(" · ", new[] { Source, MangaId.Length > 0 ? $"JM{MangaId}" : string.Empty, Progress }
+    public string Subtitle => string.Join(" · ", new[] { Source, IsAvailable ? string.Empty : "暂不可用",
+        MangaId.Length > 0 ? $"JM{MangaId}" : string.Empty, Progress }
         .Where(value => value.Length > 0));
 }
 
-internal sealed record QuickLibraryMatches(IReadOnlyList<QuickLibraryMatch> Items, int Total, bool LibraryUnavailable);
+internal sealed record QuickLibraryMatches(IReadOnlyList<QuickLibraryMatch> Items, int Total, bool LibraryUnavailable, bool HasSnapshot);

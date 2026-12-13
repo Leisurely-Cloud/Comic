@@ -41,7 +41,11 @@ public partial class LibraryPageViewModel : ObservableObject
         _readingProgressService = readingProgressService;
         _recentArchives = recentArchives ?? new RecentArchiveService(applicationSettings);
         _pageSize = applicationSettings.LibraryPageSize;
-        Items.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasItems));
+        Items.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(HasItems));
+            OnPropertyChanged(nameof(ShowLoadingIndicator));
+        };
         RefreshShelves();
     }
 
@@ -76,7 +80,10 @@ public partial class LibraryPageViewModel : ObservableObject
     public partial string UpdateCheckStatus { get; set; } = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowLoadingIndicator))]
     public partial bool IsLoading { get; set; }
+
+    public bool ShowLoadingIndicator => IsLoading && !HasItems;
 
     [ObservableProperty]
     public partial bool IsExporting { get; set; }
@@ -138,7 +145,9 @@ public partial class LibraryPageViewModel : ObservableObject
     public bool SelectedHasDuplicates => SelectedItem?.HasDuplicateDirectories == true;
 
     public bool CanWriteSelectedManga => SelectedItem is { IsMounted: false };
-    public string SelectedMountSource => SelectedItem is { IsMounted: true } item ? $"挂载来源  {item.ExternalRoot}" : string.Empty;
+    public bool CanReadSelectedManga => SelectedItem is { IsAvailable: true };
+    public string SelectedMountSource => SelectedItem is { IsMounted: true } item
+        ? $"{(item.IsAvailable ? "挂载来源" : "外部书库暂不可用")}  {item.ExternalRoot}" : string.Empty;
 
     public bool CanDeleteSelectedManga =>
         SelectedItem is { IsMounted: false } &&
@@ -232,25 +241,28 @@ public partial class LibraryPageViewModel : ObservableObject
         }
         try
         {
-            var result = await _backendClient.GetLibraryAsync(
-                keyword: Keyword.Trim(), page: _currentPage, pageSize: _pageSize,
+            var page = _currentPage;
+            var showedSnapshot = false;
+            if (!preserveItems && Items.Count == 0)
+            {
+                var cached = await GetPageAsync(snapshotOnly: true);
+                if (!IsCurrent()) return;
+                showedSnapshot = cached.IsFromSnapshot;
+                if (showedSnapshot) ApplyPage(cached, keepSelection: false);
+            }
+
+            var result = await GetPageAsync(snapshotOnly: false);
+            if (!IsCurrent()) return;
+            ApplyPage(result, preserveItems || showedSnapshot);
+
+            bool IsCurrent() => request == _loadRequest && !cancellationToken.IsCancellationRequested;
+
+            Task<LibraryListResponse> GetPageAsync(bool snapshotOnly) => _backendClient.GetLibraryAsync(
+                keyword: Keyword.Trim(), page: page, pageSize: _pageSize,
                 completion: CompletionFilter, favoritesOnly: FavoritesOnly, updatesOnly: UpdatesOnly, sort: Sort,
                 cancellationToken: cancellationToken, shelfId: SelectedShelf?.Id ?? string.Empty, tag: TagFilter,
-                readingStatus: ReadingFilter, smartShelf: (LibrarySmartShelf)SmartShelfIndex);
-            if (request != _loadRequest || cancellationToken.IsCancellationRequested) return;
-            UpdateLibraryItems(result, preserveItems);
-
-            _totalItems = result.Total;
-            _currentPage = result.Page;
-            ToReadCount = result.ToReadCount;
-            ReadingCount = result.ReadingCount;
-            ReadCount = result.ReadCount;
-            ContinueReadingRoot = result.LatestReadingItem?.RootDir ?? string.Empty;
-            ContinueReadingTitle = result.LatestReadingItem?.Title ?? string.Empty;
-            OnPropertyChanged(nameof(TotalPages));
-            OnPropertyChanged(nameof(CanGoPrevious));
-            OnPropertyChanged(nameof(CanGoNext));
-            OnPropertyChanged(nameof(PageSummary));
+                readingStatus: ReadingFilter, smartShelf: (LibrarySmartShelf)SmartShelfIndex,
+                snapshotOnly: snapshotOnly, includeUnavailable: true);
         }
         catch (OperationCanceledException)
         {
@@ -268,6 +280,22 @@ public partial class LibraryPageViewModel : ObservableObject
         {
             if (request == _loadRequest) IsLoading = false;
         }
+    }
+
+    private void ApplyPage(LibraryListResponse result, bool keepSelection)
+    {
+        UpdateLibraryItems(result, keepSelection);
+        _totalItems = result.Total;
+        _currentPage = result.Page;
+        ToReadCount = result.ToReadCount;
+        ReadingCount = result.ReadingCount;
+        ReadCount = result.ReadCount;
+        ContinueReadingRoot = result.LatestReadingItem?.RootDir ?? string.Empty;
+        ContinueReadingTitle = result.LatestReadingItem?.Title ?? string.Empty;
+        OnPropertyChanged(nameof(TotalPages));
+        OnPropertyChanged(nameof(CanGoPrevious));
+        OnPropertyChanged(nameof(CanGoNext));
+        OnPropertyChanged(nameof(PageSummary));
     }
 
     [RelayCommand]
@@ -406,20 +434,26 @@ public partial class LibraryPageViewModel : ObservableObject
     }
 
     [RelayCommand]
-    public void OpenDirectory()
+    public async Task OpenDirectoryAsync()
     {
-        if (SelectedItem is not null && !string.IsNullOrWhiteSpace(SelectedItem.RootDir))
+        if (SelectedItem is not { IsAvailable: true } item || string.IsNullOrWhiteSpace(item.RootDir)) return;
+        try
         {
-            System.Diagnostics.Process.Start("explorer.exe", SelectedItem.RootDir);
+            var directory = await _backendClient.ResolveReadableLibraryDirectoryAsync(item.RootDir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(directory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            PageError = $"无法打开漫画目录：{ex.Message}";
         }
     }
 
     [RelayCommand]
     public void OpenSourceLink()
     {
-        if (SelectedItem is not null && !string.IsNullOrWhiteSpace(SelectedItem.MangaUrl))
+        if (Uri.TryCreate(SelectedItem?.MangaUrl, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http")
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(SelectedItem.MangaUrl) { UseShellExecute = true });
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
         }
     }
 
@@ -433,6 +467,7 @@ public partial class LibraryPageViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedCoverRevision));
         OnPropertyChanged(nameof(CanWriteSelectedManga));
         OnPropertyChanged(nameof(SelectedMountSource));
+        OnPropertyChanged(nameof(CanReadSelectedManga));
         OnPropertyChanged(nameof(CanFollowSelectedManga));
         OnPropertyChanged(nameof(SelectedFollowButtonText));
         OnPropertyChanged(nameof(SelectedChapterSummary));
@@ -545,12 +580,13 @@ public partial class LibraryItemViewModel : ObservableObject
     public string LocalCoverPath { get; init; } = string.Empty;
     public long CoverRevision { get; init; }
     public bool IsMounted => ExternalRoot.Length > 0;
+    public bool IsAvailable { get; init; } = true;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DownloadedChaptersText))]
     public partial int DownloadedChapterCount { get; set; }
 
-    public string DownloadedChaptersText => $"{DownloadedChapterCount} 章";
+    public string DownloadedChaptersText => IsAvailable ? $"{DownloadedChapterCount} 章" : "暂不可用";
 
     [ObservableProperty]
     public partial string LastDownloadedChapterTitle { get; set; } = string.Empty;
@@ -587,7 +623,7 @@ public partial class LibraryItemViewModel : ObservableObject
         _ => $"磁盘 {DiskUsageBytes / 1024d:0} KB",
     };
 
-    public string CompletionText => Completed ? "下载已完成" : "下载未完成";
+    public string CompletionText => !IsAvailable ? "暂不可用" : Completed ? "下载已完成" : "下载未完成";
     public string ReadingStatusText => ReadingStatus switch
     {
         ReadingStatus.Reading => "在读",
@@ -619,6 +655,7 @@ public partial class LibraryItemViewModel : ObservableObject
             Author = dto.Author,
             RootDir = dto.RootDir,
             ExternalRoot = dto.ExternalRoot,
+            IsAvailable = dto.IsAvailable,
             MangaUrl = dto.MangaUrl,
             CoverUrl = dto.CoverUrl,
             LocalCoverPath = dto.LocalCoverPath,

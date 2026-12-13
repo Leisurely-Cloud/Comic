@@ -1,3 +1,4 @@
+using Comic.WinUI.Services;
 using Comic.WinUI.Services.Native;
 using System.Diagnostics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -96,17 +97,72 @@ public sealed class LibraryIndexTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
+    public void Snapshot_RecoversAfterCorruptionAndExcludesEntriesFromAnotherDownloadRoot()
+    {
+        Add("旧漫画");
+        var settings = new ApplicationSettingsService(Path.Combine(_root, ".settings"));
+        settings.UpdateStorageRoot(_root);
+        var snapshot = Path.Combine(settings.SettingsDirectory, "library-index.json");
+        using (var first = new LibraryStorageService(settings))
+            Assert.AreEqual("旧漫画", first.EnumerateLibraryEntries().Single().Title);
+
+        File.WriteAllText(snapshot, "{broken");
+        using (var recovered = new LibraryStorageService(settings))
+        {
+            Assert.IsNull(recovered.GetCachedLibraryEntries(CancellationToken.None));
+            Assert.AreEqual("旧漫画", recovered.EnumerateLibraryEntries().Single().Title);
+        }
+        using (var restarted = new LibraryStorageService(settings))
+            Assert.AreEqual("旧漫画", restarted.GetCachedLibraryEntries(CancellationToken.None)?.Single().Title);
+
+        settings.UpdateStorageRoot(Path.Combine(_root, ".different-library"));
+        using var switched = new LibraryStorageService(settings);
+        Assert.IsNull(switched.GetCachedLibraryEntries(CancellationToken.None));
+        Assert.AreEqual(0, switched.EnumerateLibraryEntries().Count);
+    }
+
+    [TestMethod]
+    public void Snapshot_ReconcilesAdditionsAndRemovalsWhileApplicationWasClosed()
+    {
+        var before = Add("已移动漫画");
+        var settings = new ApplicationSettingsService(Path.Combine(_root, ".settings"));
+        settings.UpdateStorageRoot(_root);
+        using (var first = new LibraryStorageService(settings))
+            Assert.AreEqual(1, first.EnumerateLibraryEntries().Count);
+
+        Directory.Delete(before, true);
+        Add("新增漫画");
+        using var restarted = new LibraryStorageService(settings);
+        Assert.AreEqual("已移动漫画", restarted.GetCachedLibraryEntries(CancellationToken.None)?.Single().Title);
+        Assert.AreEqual(0, restarted.IndexedEntryBuildCount);
+        Assert.AreEqual("新增漫画", restarted.EnumerateLibraryEntries().Single().Title);
+        Assert.AreEqual("新增漫画", restarted.GetCachedLibraryEntries(CancellationToken.None)?.Single().Title);
+    }
+
+    [TestMethod]
     public void ThousandManga_WarmQueriesReuseAllEntries()
     {
         for (var i = 0; i < 1000; i++) Add($"漫画{i:D4}");
-        using var library = new LibraryStorageService(_root);
+        var settings = new ApplicationSettingsService(Path.Combine(_root, ".settings"));
+        settings.UpdateStorageRoot(_root);
+        using var library = new LibraryStorageService(settings);
         var timer = Stopwatch.StartNew();
         Assert.AreEqual(1000, library.EnumerateLibraryEntries().Count);
         var cold = timer.Elapsed.TotalMilliseconds;
         var baseline = library.IndexedEntryBuildCount;
         timer.Restart();
         Assert.AreEqual(1000, library.EnumerateLibraryEntries().Count);
-        TestContext.WriteLine($"1000 部漫画：首次索引 {cold:N1} ms，重复查询 {timer.Elapsed.TotalMilliseconds:N1} ms。");
+        var warm = timer.Elapsed.TotalMilliseconds;
         Assert.AreEqual(baseline, library.IndexedEntryBuildCount);
+
+        using var restarted = new LibraryStorageService(settings);
+        timer.Restart();
+        var cached = restarted.GetCachedLibraryEntries(CancellationToken.None);
+        var firstDisplay = timer.Elapsed.TotalMilliseconds;
+        Assert.AreEqual(1000, cached?.Count);
+        Assert.AreEqual(0, restarted.IndexedEntryBuildCount);
+        timer.Restart();
+        Assert.AreEqual(1000, restarted.EnumerateLibraryEntries().Count);
+        TestContext.WriteLine($"1000 部漫画：首次索引 {cold:N1} ms，重复查询 {warm:N1} ms，重启后读取快照 {firstDisplay:N1} ms，后台核对 {timer.Elapsed.TotalMilliseconds:N1} ms。");
     }
 }

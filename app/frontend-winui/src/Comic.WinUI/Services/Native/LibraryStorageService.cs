@@ -35,6 +35,7 @@ public sealed partial class LibraryStorageService : IDisposable
     {
         _storagePreferences = applicationSettings;
         _externalRoots = ReadExternalRoots(applicationSettings.ExternalLibraryRoots);
+        ConfigureLibrarySnapshot(applicationSettings.SettingsDirectory);
     }
 
     internal LibraryStorageService(
@@ -189,13 +190,26 @@ public sealed partial class LibraryStorageService : IDisposable
         DownloadLibraryChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    public IReadOnlyList<LibraryEntry> EnumerateLibraryEntries(CancellationToken cancellationToken = default)
+    public IReadOnlyList<LibraryEntry> EnumerateLibraryEntries(CancellationToken cancellationToken = default,
+        bool includeUnavailable = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_libraryCacheLock)
         {
             var managed = MergeEntries(_index.GetEntries((directory, size) => BuildLibraryEntry(directory, size), cancellationToken));
-            return managed.Concat(EnumerateExternalEntries(cancellationToken)).ToList().AsReadOnly();
+            var availableRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var live = managed.Concat(EnumerateExternalEntries(availableRoots, cancellationToken)).ToArray();
+            cancellationToken.ThrowIfCancellationRequested();
+            var previous = ReadLibrarySnapshot();
+            var cached = previous is not null && SamePath(previous.StorageRoot, StorageRoot) ? previous.Entries : [];
+            var offlineRoots = _externalRoots.Where(root => !availableRoots.Contains(root) && !PathsOverlap(root, StorageRoot))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var snapshot = live.Concat(cached.Where(entry => offlineRoots.Contains(entry.ExternalRoot) &&
+                    SamePath(Path.GetDirectoryName(entry.RootDirectory), entry.ExternalRoot))
+                .Select(entry => entry with { IsAvailable = false })).OrderBy(entry => entry.RootDirectory, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            SaveLibrarySnapshot(snapshot, previous);
+            return Array.AsReadOnly(includeUnavailable ? snapshot : live);
         }
     }
 
@@ -1161,6 +1175,7 @@ public sealed record LibraryEntry(
     public long DiskUsageBytes { get; init; }
     public DateTime AddedAt { get; init; }
     public string ExternalRoot { get; init; } = string.Empty;
+    public bool IsAvailable { get; init; } = true;
     public string LocalCoverPath { get; init; } = string.Empty;
     public long CoverRevision { get; init; }
 }

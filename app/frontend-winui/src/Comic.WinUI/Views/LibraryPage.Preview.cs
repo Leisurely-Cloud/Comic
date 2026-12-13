@@ -63,7 +63,7 @@ public sealed partial class LibraryPage
 
     private async Task ShowLibraryPreviewAsync(LibraryItemViewModel? selected)
     {
-        if (selected is null || ViewModel.IsLoading || _previewDialog is not null || !CanAcceptArchiveDrop) return;
+        if (selected is not { IsAvailable: true } || ViewModel.IsLoading || _previewDialog is not null || !CanAcceptArchiveDrop) return;
         using var archiveBlock = BlockArchiveInput();
         var viewModel = ViewModel;
         var books = viewModel.Items.ToArray();

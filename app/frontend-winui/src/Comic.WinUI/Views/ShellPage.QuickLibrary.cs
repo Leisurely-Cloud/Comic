@@ -74,13 +74,13 @@ public sealed partial class ShellPage
         results.SelectionChanged += (_, _) =>
         {
             var selected = Selected();
-            dialog.IsPrimaryButtonEnabled = selected is not null;
-            dialog.IsSecondaryButtonEnabled = selected is not null;
+            dialog.IsPrimaryButtonEnabled = selected?.IsAvailable == true;
+            dialog.IsSecondaryButtonEnabled = selected?.IsAvailable == true;
             tasks.IsEnabled = selected?.MangaId is { Length: > 0 };
         };
         results.DoubleTapped += (_, _) =>
         {
-            if (Selected() is null) return;
+            if (Selected()?.IsAvailable != true) return;
             openFromList = true;
             dialog.Hide();
         };
@@ -97,7 +97,7 @@ public sealed partial class ShellPage
         dialog.Closing += (_, _) => search?.Cancel();
         dialog.SecondaryButtonClick += async (_, args) =>
         {
-            if (Selected() is not { } item)
+            if (Selected() is not { IsAvailable: true } item)
             {
                 args.Cancel = true;
                 return;
@@ -123,7 +123,7 @@ public sealed partial class ShellPage
         };
         results.KeyDown += (_, args) =>
         {
-            if (args.Key != VirtualKey.Enter || Selected() is null) return;
+            if (args.Key != VirtualKey.Enter || Selected()?.IsAvailable != true) return;
             args.Handled = true;
             openFromList = true;
             dialog.Hide();
@@ -131,7 +131,7 @@ public sealed partial class ShellPage
         input.TextChanged += async (_, _) => await FindAsync(debounce: true);
         input.KeyDown += (_, args) =>
         {
-            if (args.Key == VirtualKey.Enter && Selected() is not null)
+            if (args.Key == VirtualKey.Enter && Selected()?.IsAvailable == true)
             {
                 args.Handled = true;
                 openFromList = true;
@@ -156,7 +156,7 @@ public sealed partial class ShellPage
                     string.Equals(JmComicService.ParseMangaId(task.Url).MangaId, item.MangaId, StringComparison.Ordinal))?.Id;
                 NavigateToPage("tasks", taskId);
             }
-            else if (action == ContentDialogResult.Primary || openFromList)
+            else if ((action == ContentDialogResult.Primary || openFromList) && item.IsAvailable)
             {
                 var destination = item.IsArchive ? new ReaderNavigationArgs(null, null, item.Path)
                     : new ReaderNavigationArgs(item.Path, null);
@@ -189,10 +189,21 @@ public sealed partial class ShellPage
             try
             {
                 if (debounce) await Task.Delay(180, token);
+                var cached = await searchService.FindAsync(keyword, token, snapshotOnly: true);
+                token.ThrowIfCancellationRequested();
+                if (cached.HasSnapshot || cached.Items.Count > 0)
+                {
+                    ShowRows(cached);
+                    status.Text = "正在核对本地书库…";
+                }
                 var matches = await searchService.FindAsync(keyword, token);
                 token.ThrowIfCancellationRequested();
-                results.ItemsSource = matches.Items.Select(CreateQuickLibraryRow).ToArray();
-                results.SelectedIndex = results.Items.Count > 0 ? 0 : -1;
+                if (matches.LibraryUnavailable && cached.HasSnapshot)
+                {
+                    status.Text = "暂时无法核对书库，已保留上次结果。";
+                    return;
+                }
+                ShowRows(matches);
                 status.Text = matches.LibraryUnavailable ? "暂时无法读取书库，仍可查找压缩包记录。" :
                     matches.Total == 0 ? "没有找到本地漫画或压缩包记录。" :
                     matches.Total > matches.Items.Count && keyword.Length > 0
@@ -207,6 +218,16 @@ public sealed partial class ShellPage
             {
                 if (ReferenceEquals(search, request)) search = null;
             }
+        }
+
+        void ShowRows(QuickLibraryMatches matches)
+        {
+            var selectedPath = Selected()?.Path;
+            var rows = matches.Items.Select(CreateQuickLibraryRow).ToArray();
+            var selectedIndex = Array.FindIndex(rows, row => row.Tag is QuickLibraryMatch item &&
+                string.Equals(item.Path, selectedPath, StringComparison.OrdinalIgnoreCase));
+            results.ItemsSource = rows;
+            results.SelectedIndex = selectedIndex >= 0 ? selectedIndex : rows.Length > 0 ? 0 : -1;
         }
     }
 

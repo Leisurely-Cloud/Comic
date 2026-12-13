@@ -29,6 +29,33 @@ public sealed class ExternalLibraryFolderTests
     public void Cleanup() => Directory.Delete(_directory, recursive: true);
 
     [TestMethod]
+    public void MountedSnapshot_RetainsDetachedTitlesThenReconcilesOnReconnect()
+    {
+        var (book, _) = MakeBook(_external, "123456");
+        using (var library = new LibraryStorageService(_settings))
+        {
+            library.MountExternalFolder(_external);
+            Assert.IsTrue(library.EnumerateLibraryEntries().Single().IsAvailable);
+        }
+        var detached = _external + "-detached";
+        Directory.Move(_external, detached);
+
+        using var restarted = new LibraryStorageService(_settings);
+        Assert.AreEqual(book, restarted.GetCachedLibraryEntries(CancellationToken.None)?.Single().RootDirectory);
+        Assert.AreEqual(0, restarted.EnumerateLibraryEntries().Count);
+        var offline = restarted.EnumerateLibraryEntries(includeUnavailable: true).Single();
+        Assert.IsFalse(offline.IsAvailable);
+        Assert.AreEqual(book, offline.RootDirectory);
+        Assert.ThrowsExactly<UnauthorizedAccessException>(() => restarted.ResolveReadableLibraryRoot(book));
+
+        Directory.Move(detached, _external);
+        Assert.IsTrue(restarted.EnumerateLibraryEntries(includeUnavailable: true).Single().IsAvailable);
+        restarted.UnmountExternalFolder(_external);
+        Assert.AreEqual(0, restarted.GetCachedLibraryEntries(CancellationToken.None)?.Count);
+        Assert.AreEqual(0, restarted.EnumerateLibraryEntries(includeUnavailable: true).Count);
+    }
+
+    [TestMethod]
     public async Task Mount_IndexesAndReadsInPlaceAcrossRestart_WithoutAllowingMutations()
     {
         var (book, image) = MakeBook(_external, "123456");

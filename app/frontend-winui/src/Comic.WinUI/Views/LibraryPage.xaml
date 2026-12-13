@@ -256,7 +256,7 @@
                     <!-- Loading Indicator -->
                     <StackPanel Grid.Row="1"
                                 HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12"
-                                Visibility="{x:Bind ViewModel.IsLoading, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                                Visibility="{x:Bind ViewModel.ShowLoadingIndicator, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
                         <ProgressRing IsActive="{x:Bind ViewModel.IsLoading, Mode=OneWay}"
                                       Width="48" Height="48"
                                       HorizontalAlignment="Center" />
@@ -502,7 +502,7 @@
                             <Button Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2"
                                     HorizontalAlignment="Stretch"
                                     Style="{StaticResource AccentButtonStyle}"
-                                    Click="OnReadClick">
+                                    Click="OnReadClick" IsEnabled="{x:Bind ViewModel.CanReadSelectedManga, Mode=OneWay}">
                                 <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                                     <FontIcon Glyph="&#xE8A5;" FontSize="14" />
                                     <TextBlock Text="阅读漫画" />
@@ -510,7 +510,8 @@
                             </Button>
                             <Button Grid.Row="1" Grid.Column="0"
                                     HorizontalAlignment="Stretch"
-                                    Command="{x:Bind ViewModel.OpenDirectoryCommand, Mode=OneWay}">
+                                    Command="{x:Bind ViewModel.OpenDirectoryCommand, Mode=OneWay}"
+                                    IsEnabled="{x:Bind ViewModel.CanReadSelectedManga, Mode=OneWay}">
                                 <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                                     <FontIcon Glyph="&#xE8B7;" FontSize="14" />
                                     <TextBlock Text="打开目录" />

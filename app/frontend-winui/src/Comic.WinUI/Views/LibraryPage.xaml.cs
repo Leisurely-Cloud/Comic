@@ -74,7 +74,7 @@ public sealed partial class LibraryPage : Page
 
     private void OnReadClick(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedItem is not null && !string.IsNullOrEmpty(ViewModel.SelectedItem.RootDir))
+        if (ViewModel.SelectedItem is { IsAvailable: true } && !string.IsNullOrEmpty(ViewModel.SelectedItem.RootDir))
         {
             Frame.Navigate(typeof(ReaderPage), ViewModel.SelectedItem.RootDir);
         }

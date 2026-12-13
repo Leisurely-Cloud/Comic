@@ -20,6 +20,7 @@ public sealed record LibraryItemDto
     public string RootDir { get; set; } = string.Empty;
 
     public string ExternalRoot { get; set; } = string.Empty;
+    public bool IsAvailable { get; set; } = true;
 
     [JsonPropertyName("manga_url")]
     public string MangaUrl { get; set; } = string.Empty;
@@ -78,6 +79,7 @@ public sealed class LibraryListResponse
     public int ReadingCount { get; set; }
     public int ReadCount { get; set; }
     public LibraryItemDto? LatestReadingItem { get; set; }
+    public bool IsFromSnapshot { get; set; }
 }
 
 internal sealed record ExternalLibraryFolder(string Path, bool IsAvailable);
